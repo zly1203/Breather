@@ -46,8 +46,8 @@ threshold.
 
 If the core feature is "remind me to rest every so often," pomo,
 Flomo, and Stretchly already cover it. Differentiation has to come
-from "AI awareness": knowing interaction rounds, interaction density,
-and code-change volume, rather than tracking a clock.
+from "AI awareness": understanding global active time, deliberate
+prompt cadence, and real idle gaps rather than tracking a clock.
 
 ## Core insight: six neural mechanisms
 
@@ -148,6 +148,27 @@ capacity at the physiological level.
   what's actually happening rather than repeating "time to rest."
 - **Local-only**: state lives on disk, no server, no pricing, open
   source.
+
+## Current product decisions
+
+These decisions preserve the research foundation without turning the
+product into a surveillance system or a project-management tool:
+
+- **One person, one timeline.** Multiple Claude windows and projects share
+  one global active-time model. Overlapping work is counted once.
+- **Interaction means intent.** A submitted prompt counts as one interaction;
+  clustered completions do not inflate prompting density.
+- **Rest and history are separate concepts.** Five idle minutes reset
+  continuous fatigue; thirty idle minutes close the work block in history.
+- **Private by construction.** Breather never reads or sends prompts,
+  responses, project paths, or transcripts. Short one-way identifiers are
+  used locally only to pair lifecycle events.
+- **The user starts it.** Hook setup is automatic, but activity is not
+  recorded until the user confirms sensitivity and clicks Start monitoring.
+  Later launches resume automatically, and sensitivity changes apply live.
+- **Research constants stay recognizable.** The 90-minute session curve,
+  cumulative-day bands, prompting-density windows, break quality, time-of-day
+  weighting, and the existing reminder message pools remain the core model.
 
 ## Core references
 

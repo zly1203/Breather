@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Breather</title>
-  <link rel="stylesheet" href="style.css?v=12">
+  <link rel="stylesheet" href="style.css?v=16">
 </head>
 <body>
   <div class="container">
@@ -14,21 +14,22 @@
         <div class="blob-container" id="blob-container">
           <img src="cup.png" alt="" class="blob-img blob-calm" draggable="false">
         </div>
-        <p class="status-text" id="brain-status"></p>
-        <p class="empty-hint" id="no-session">Start coding. I'll be here.</p>
+        <p class="monitoring-status" id="monitoring-status" data-tone="checking" aria-live="polite">
+          Connecting to Claude…
+        </p>
       </div>
     </header>
 
-    <section class="activity-card" id="activity-card">
-      <div class="activity-row" id="today-row">
+    <section class="activity-card">
+      <div class="activity-row">
         <span class="activity-label">Today</span>
         <span class="activity-value" id="today-value">—</span>
       </div>
-      <div class="activity-row" id="session-row">
+      <div class="activity-row">
         <span class="activity-label">Now</span>
         <span class="activity-value" id="session-value">—</span>
       </div>
-      <div class="activity-row" id="interactions-row">
+      <div class="activity-row">
         <span class="activity-label">Interactions</span>
         <span class="activity-value" id="interactions-value">—</span>
       </div>
@@ -36,7 +37,10 @@
 
     <section class="intensity-group">
       <div class="intensity-row">
-        <span class="intensity-label">Reminders</span>
+        <label class="intensity-label" for="intensity-slider">Reminders</label>
+        <span class="intensity-save-status" id="intensity-save-status" data-tone="neutral" aria-live="polite">
+          Loading…
+        </span>
       </div>
       <div class="slider-track-container">
         <input
@@ -47,6 +51,8 @@
           value="50"
           step="1"
           class="slider"
+          aria-describedby="intensity-save-status"
+          disabled
         >
       </div>
       <div class="slider-anchors">
@@ -56,11 +62,14 @@
     </section>
 
     <footer>
-      <p class="footer-line">Take care of yourself</p>
+      <button type="button" class="start-monitoring" id="start-monitoring" hidden>
+        Start monitoring
+      </button>
+      <p class="footer-line" id="footer-line">Take care of yourself</p>
     </footer>
 
   </div>
   <script src="blob.js?v=11"></script>
-  <script src="app.js?v=11"></script>
+  <script src="app.js?v=14"></script>
 </body>
 </html>

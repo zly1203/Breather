@@ -21,6 +21,11 @@ out of your way.
   <img src="docs/screenshot-tired.png" width="220" alt="Tired: sleepy cat">
 </p>
 
+> **Development status — unreleased:** The explicit Start step,
+> dual Claude hooks, and global active-time model described below are
+> implemented in the current development snapshot. The downloadable
+> v0.1.0 release does not contain these changes yet.
+
 ---
 
 ## Requirements
@@ -39,9 +44,16 @@ it'll just have nothing to listen to.
    xattr -cr /Applications/Breather.app
    ```
 
-4. Launch Breather from Applications. On first launch it registers
-   a hook into Claude Code automatically and fires a confirmation
-   notification.
+4. Launch Breather from Applications. It safely installs exactly one
+   UserPromptSubmit hook and one Stop hook while preserving other Claude
+   hooks. Running Claude Code sessions pick up the change automatically.
+5. Wait for **Ready to monitor**, choose the reminder sensitivity, then
+   click **Start monitoring**. Events are acknowledged but not recorded
+   before Start.
+
+After the first Start, Breather resumes monitoring automatically on later
+launches. The header says **Monitoring · Active** while Claude is working
+and **Monitoring · Waiting** between turns.
 
 ### If you don't see the confirmation notification
 
@@ -52,16 +64,16 @@ apps. Open **System Settings → Notifications**, scroll to
 ## Uninstall
 
 1. Drag `Breather.app` from Applications to the Trash.
-2. Remove the hook Breather installed:
+2. If you installed the CLI from a local package, run `breather uninstall`.
+   It removes only Breather's Hook and keeps your history.
 
-   ```
-   rm -rf ~/.breather
-   ```
+Without the CLI, delete only `~/.breather/hook.sh`, then edit
+`~/.claude/settings.json` and remove only Hook handlers whose `command`
+points to that file. Leave other handlers in the same group untouched.
+This keeps `~/.breather/state.json`, which contains your history.
 
-3. Edit `~/.claude/settings.json` and remove any entry under
-   `hooks.Stop` whose `command` is `~/.breather/hook.sh`. Or, if
-   you kept the CLI, run `npx breather uninstall` instead of steps
-   2 and 3; it cleans up both.
+Delete `~/.breather/state.json` separately only if you also want to erase
+your history.
 
 ---
 
@@ -72,12 +84,24 @@ apps. Open **System Settings → Notifications**, scroll to
 | Not working | Focused | Time to rest |
 
 The slider tunes how sensitive Breather is. **Less** means it stays
-quiet longer; **More** means it'll notice fatigue sooner.
+quiet longer; **More** means it'll notice fatigue sooner. Changes apply
+to the current work period as soon as the UI says **Applied now**.
 
 Under the hood, Breather tracks five dimensions of fatigue: session
 length, today's total, prompting pace, break debt, and time of day.
 When the combined score crosses your threshold, it picks a gentle
-message and delivers it at the next natural pause in your work.
+message after Claude finishes a reply, when it is least likely to
+interrupt you.
+
+If you use several Claude windows or projects, Breather still sees one
+person doing one body of work. Overlapping work time is counted once,
+while every prompt you deliberately send still counts as an interaction.
+A pause of five minutes gives your continuous-fatigue score a reset;
+thirty minutes closes the work block in history.
+
+Breather does not read your prompts, replies, project paths, or transcripts.
+The hooks send only the event type and short one-way identifiers used locally
+to pair a submitted prompt with its completion.
 
 ---
 
@@ -90,6 +114,7 @@ question? [Open an issue](https://github.com/zly1203/Breather/issues).
 
 - [Origin story](./CONTEXT.md): why this exists
 - [Product requirements](./PRD.md): the thinking behind the design
+- [Development status](./STATUS.md): what is implemented and what remains
 
 ## License
 

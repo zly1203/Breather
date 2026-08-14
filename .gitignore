@@ -26,9 +26,5 @@ src-tauri/gen/
 *.bak.*
 *.tmp
 
-# Internal dev-only docs (not for public distribution)
-CHARACTER_IMAGE_FIX.md
+# Personal local design reference
 taste-skill.md
-
-# Dev preview pages (not used by the app bundle)
-ui/preview-*.html

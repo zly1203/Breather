@@ -104,13 +104,13 @@ Claude Code hooks.
 
 - A small menubar icon; click to open the status window.
 - No Dock icon. Stays out of the way.
-- Optional launch-at-login.
+- Launch-at-login is planned but not enabled in the current build.
 - Future expansion to other AI coding tools.
 
 ### Architecture
 
 ```
-Claude Code (Stop hook)
+Claude Code (Submit + Stop hooks)
     │  hook.sh → HTTP POST
     ▼
 Breather menubar app (Tauri, localhost:17422)
@@ -128,15 +128,28 @@ Breather menubar app (Tauri, localhost:17422)
 
 ### Core features
 
+#### F0. Explicit activation and recovery
+
+Hook setup runs automatically, but lifecycle events are acknowledged
+without being recorded until the user explicitly clicks **Start monitoring**.
+The UI exposes checking, ready, active, waiting, not-found, and error states,
+with a safe retry path. After the first Start, monitoring resumes automatically
+on later launches. The sensitivity slider remains available and applies changes
+to the current work period immediately.
+
 #### F1. Smart session tracking
 
 Not just a clock. Tracks:
 
-- Session duration.
-- Interaction count (one Claude Code Stop event = one interaction).
-- Interaction density over a sliding window.
-- Automatic session lifecycle (30 minutes without an interaction
-  closes the session and writes a summary).
+- Active duration on one global human timeline. Overlapping Claude
+  sessions never multiply the clock.
+- Interaction count (one accepted UserPromptSubmit = one interaction;
+  Stop never increments it).
+- Prompting density over a sliding window, based on submissions rather
+  than clustered background completions.
+- A five-minute all-idle gap resets continuous fatigue without splitting
+  history. A 30-minute all-idle gap closes the work block and writes a
+  summary.
 
 #### F2. Context-aware reminders
 
@@ -153,10 +166,11 @@ Pomodoro timer. The dimensions are:
 5. **Time of day**: multiplier that makes late-night work feel
    fatigued sooner.
 
-When the combined score crosses the user's threshold, Breather
-waits for a natural pause in their work (based on median gap
-between recent interactions) and then picks a message. Reminders
-have a jittered cooldown to avoid habituation.
+When the combined score crosses the user's threshold, Breather uses
+an accepted Stop event as the natural delivery boundary and then picks
+a message. The score check and cooldown reservation are atomic, so
+several Claude sessions finishing together can produce at most one
+reminder. Reminders have a jittered cooldown to avoid habituation.
 
 #### F3. Continuous intensity control
 
@@ -185,8 +199,10 @@ when the character changes to "tired."
 
 #### F6. Safety net
 
-- If the app isn't running when a hook fires, the hook returns an
-  `additionalContext` message nudging the user to open Breather.
+- UserPromptSubmit delivery failures fail open and stay silent so they never
+  interfere with Claude.
+- Stop returns a fixed `systemMessage` when local delivery or persistence
+  fails, nudging the user to check Breather without exposing private content.
 - The app auto-installs its Claude Code hook on first launch
   (idempotent; preserves other hooks the user has configured).
 
@@ -220,19 +236,23 @@ progress bar.
 | Desktop framework | Tauri v2 | Rust backend + system WebView, ~10MB |
 | Backend | Rust + Axum | HTTP server, state, fatigue engine |
 | Frontend | HTML / CSS / JS | Outfit (bundled locally), frosted-glass UI |
-| Hook | Bash + curl | Silent on failure, one POST per Stop event |
+| Hook | Bash + curl | Minimal local Submit + Stop lifecycle events |
 | Notifications | mac-notification-sys | Native macOS, bound to app bundle ID |
 | Persistence | JSON | `~/.breather/state.json`, atomic writes |
-| Autostart | tauri-plugin-autostart | macOS LaunchAgent |
+| Autostart | tauri-plugin-autostart | Bundled; enablement is planned |
 
 ### Install
 
 Drop `Breather.app` into `/Applications`. On first launch the app:
 
 1. Writes `~/.breather/hook.sh`.
-2. Registers a Stop hook in `~/.claude/settings.json`, preserving
-   any other hooks that were there.
-3. Fires a confirmation notification.
+2. Registers one UserPromptSubmit and one Stop hook in
+   `~/.claude/settings.json`, preserving any other hooks that were there.
+3. Shows **Ready to monitor** and waits for the user to choose sensitivity
+   and click **Start monitoring** before recording activity.
+
+Running Claude Code sessions hot-load the user Hook settings; they do not need
+to be closed. Returning users resume monitoring automatically.
 
 No CLI step required. A CLI (`bin/breather.js`) is kept as a
 fallback for `init` / `status` / `uninstall`.
@@ -243,15 +263,20 @@ fallback for `init` / `status` / `uninstall`.
 
 ```json
 {
+  "schema_version": 2,
   "current_session": {
     "start_time": 1679234567890,
     "interaction_count": 42,
     "recent_interactions": [],
-    "last_reminder_time": null
+    "last_reminder_time": null,
+    "active_ms": 5400000,
+    "continuous_active_ms": 1800000,
+    "in_flight": []
   },
   "today": {
     "date": "2026-04-20",
     "total_minutes": 180,
+    "active_ms": 10800000,
     "sessions": 3
   },
   "last_session_summary": null,
@@ -280,10 +305,11 @@ targets for a future evaluation, not current numbers.
 
 ## 8. Scope
 
-### Current MVP
+### Current local MVP (unreleased)
 
-- Tauri macOS menubar app (universal binary).
-- Claude Code Stop hook → HTTP → app.
+- Tauri macOS menubar app (current build workflow targets Apple silicon).
+- Explicit first-use Start, visible operational status, and setup retry.
+- Claude Code Submit + Stop hooks → HTTP → app.
 - Session tracking (duration, interaction count, density).
 - Five-dimension fatigue score + intensity-driven threshold.
 - Continuous intensity slider (1 to 100, linear interpolation).
@@ -291,8 +317,7 @@ targets for a future evaluation, not current numbers.
 - Three-character state indicator with cross-fade transitions.
 - Automatic session close and optional summary notification.
 - Rolling history (last 50 sessions).
-- "App not running" hint through Claude Code's `additionalContext`.
-- Launch-at-login.
+- "Interaction not saved" hint through Claude Code's `systemMessage`.
 - Breathing-room UI (Outfit font bundled locally, frosted glass).
 
 ### Future directions
