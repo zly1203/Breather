@@ -7,6 +7,12 @@ not development snapshots.
 
 ### Added
 
+- Codex-first desktop connection, with an explicit hook-review gate and a
+  fresh verified local signal before setup is shown as ready.
+- Codex Submit/Stop, Interrupt, and SessionEnd handling with provider-separated
+  identifiers, strict turn matching, and bounded out-of-order deduplication.
+- Codex-only setup/repair/disconnect; the desktop entrypoints do not invoke
+  Claude, inspect its settings, or install its hooks. Legacy code is retained.
 - Explicit first-use Start and automatic resume on later launches.
 - Visible monitoring and Claude Hook setup status with safe retry.
 - A matching soft paper-textured illustration for connection/storage issues.
@@ -34,6 +40,10 @@ not development snapshots.
   cannot overwrite a newer pause state.
 - Help has a larger click target and readable, wrapping feedback.
 - Maintainer CI uses Node 24; the fallback developer CLI requires Node 22+.
+- Test discovery is limited to the test directory so concurrent Cargo builds
+  cannot make Node discover disappearing native build artifacts.
+- Hosted checks use an available macOS runner and an advisory parser compatible
+  with the current database. Existing dependency alerts remain release blockers.
 - Claude integration now uses one UserPromptSubmit and one Stop hook.
 - Five minutes of complete inactivity restores continuous fatigue while thirty
   minutes closes the work block in history.

@@ -8,27 +8,28 @@ crash reporting, or session replay.
 
 ## What Breather processes
 
-Claude Code supplies JSON context to a short-lived local hook process; that
+Codex supplies JSON context to a short-lived local hook process; that
 provider-supplied context can include content. Breather's hook extracts only
 lifecycle metadata and discards the rest without inspecting prompt/response
 text or writing it to disk. The payload forwarded to the app is limited to:
 
-- the lifecycle event type;
+- the provider name and lifecycle event type;
 - a short, installation-scoped one-way session identifier;
-- a short, installation-scoped one-way prompt identifier when Claude provides
-  one.
+- a short, installation-scoped one-way turn identifier for turn events.
 
 Breather uses these signals to calculate active time, interaction counts,
 breaks, and reminder eligibility. The app does not receive or store prompt text,
-Claude responses, transcripts, project names, project paths, source code,
+model responses, transcripts, project names, project paths, source code,
 clipboard contents, or keystrokes.
 
 ## Where data lives
 
 Settings, current activity, up to 50 completed work blocks, a private local
 request-signing secret, and bounded technical diagnostics are stored under
-`~/.breather` on your Mac. Claude hook registration is stored in the user's
-`~/.claude/settings.json`. Communication between the hook and app is limited
+`~/.breather` on your Mac. Codex hook registration is stored in
+`$CODEX_HOME/hooks.json` (normally `~/.codex/hooks.json`). The desktop build
+does not access Claude settings; legacy Claude adapter code remains in the
+repository. Communication between the hook and app is limited
 to the loopback interface on the same Mac. Each request carries a short-lived
 HMAC proof with a timestamp and one-time nonce; the long-lived secret stays in
 its private file and is never sent to the local HTTP service.
@@ -46,7 +47,7 @@ stable error codes. Local diagnostics are retained for at most seven days and
 bounded to 5 MiB.
 
 The export excludes prompts, responses, transcripts, project paths, raw
-session identifiers, credentials, Claude settings, and work-history contents.
+session identifiers, credentials, provider settings, and work-history contents.
 Breather shows a privacy summary before export. You can inspect the saved
 report before choosing whether to share it. It is never uploaded automatically.
 
@@ -57,7 +58,7 @@ Review attachments before sharing them.
 ## Your controls
 
 You can pause monitoring without removing the app. Removing Breather's hooks
-stops new Claude lifecycle signals while leaving history intact. Deleting local
+stops new Codex lifecycle signals while leaving history intact. Deleting local
 history is a separate action so it cannot happen accidentally. See
 [SUPPORT.md](SUPPORT.md) for safe removal instructions.
 

@@ -372,7 +372,7 @@ pub fn claim_fatigue_reminder_at(
     // reserving the notification so that old work cannot claim a reminder
     // after the boundary has completed.
     if !state.monitoring_enabled
-        || state.claude_disconnected
+        || state.selected_provider_disconnected()
         || state_mgr.monitoring_generation() != generation
     {
         return None;

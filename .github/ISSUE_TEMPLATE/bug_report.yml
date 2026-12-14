@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please do not paste prompts, Claude responses, transcripts, project paths, access tokens, or your full Claude settings file. A diagnostics export is safer when available.
+        Please do not paste prompts, model responses, transcripts, project paths, access tokens, or provider configuration files. A diagnostics export is safer when available.
   - type: input
     id: version
     attributes:

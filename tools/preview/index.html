@@ -29,9 +29,11 @@
 </style>
 <main>
   <h1>Breather · 进度与交互预览</h1>
-  <p class="intro">本轮基础收尾已完成，完整发布版仍在开发。下面直接加载当前 App 界面，所有数据和操作均为模拟。</p>
+  <p class="intro">当前优先完成 Codex，完整发布版仍在开发。下面直接加载当前 App 界面，所有数据和操作均为模拟，不会启动任何 AI 工具。</p>
   <nav aria-label="选择预览场景">
     <button data-scene="start" aria-pressed="true">首次开始</button>
+    <button data-scene="review-required" aria-pressed="false">Codex 连接确认</button>
+    <button data-scene="waiting" aria-pressed="false">重开后等待信号</button>
     <button data-scene="on" aria-pressed="false">监测中 · 空闲</button>
     <button data-scene="active" aria-pressed="false">监测中 · 有活动</button>
     <button data-scene="tired" aria-pressed="false">需要休息</button>
@@ -47,32 +49,37 @@
     <aside>
       <h2>你可以这样检查</h2>
       <p id="hint" role="status">先拖动提醒滑杆，再点 Start monitoring，看看是否清楚感受到“已经开始”。</p>
+      <button id="simulate-codex-signal" hidden>模拟已确认并发送消息</button>
       <h2>本轮已完成</h2>
       <ul>
         <li>暂停会取消尚未交给系统的旧提醒。</li>
         <li>统一 Monitoring / Paused；滑杆用“少提醒／多提醒”，不再常驻 Saved。</li>
         <li>连接与存储异常使用同系列插画，并解释受影响的设置。</li>
+        <li>Codex 连接确认与开始监测分开，不会把“尚未连接”显示为监测中。</li>
         <li>统计范围更明确，刷新失败时保留已有数字。</li>
         <li>Help 更好点击，长错误提示能够换行。</li>
         <li>重新梳理市场变化、产品范围与发布验收。</li>
       </ul>
       <h2>仍待完成</h2>
-      <p>本地 Codex 接入、失败/中断事件收尾、自动任务统计边界、苹果签名和真实用户内测。</p>
-      <p class="detail">本轮 155 项 Node 测试通过；上轮 172 项 Rust 测试及本机构建通过。预览用于检查外观和交互，不能验证真实采集、系统通知或原生文件对话框。</p>
+      <p>Codex 真实使用验收、自动任务统计边界、苹果签名和真实用户内测。当前不测试或使用 Claude。</p>
+      <p class="detail">预览用于检查外观和交互，不能验证真实采集、系统通知或原生文件对话框。测试结果与发布进度以项目记录为准。</p>
     </aside>
   </div>
 </main>
 <script>
   const frame = document.querySelector('iframe');
   const hint = document.getElementById('hint');
+  const signalButton = document.getElementById('simulate-codex-signal');
   let selectedScene = 'start';
   const tips = {
     start: '先拖动提醒滑杆，再点 Start monitoring，看看是否清楚感受到“已经开始”。',
+    'review-required': '首次连接需要在 Codex 的 Settings → Hooks 确认 Breather，再发送一条消息。连接未确认前不会显示监测中。点 Help 查看说明，或点下方按钮模拟确认完成。',
+    waiting: '重新打开 Breather 后，先等待一条 Codex 消息确认连接仍有效；不代表需要重新设置。如果没有收到信号，再检查 Settings → Hooks。点击下方按钮可模拟信号到达。',
     on: 'Monitoring 表示已开始监测。此刻没有新活动也仍然开启，不再切换 On / Active。点击 Help 可以暂停。',
     active: 'Remind me → Less often / More often，直接调节提醒多少。调整成功只短暂出现 Updated，然后恢复安静；没有额外的保存按钮。',
     tired: '这里展示原有困猫插画。数据为固定示例，不代表你的真实工作状态。',
     paused: '暂停时也能调整提醒多少，但不会因此开始监测。点击 Resume monitoring 才恢复。',
-    error: '新插画只在连接或本地存储异常时出现。点击 Retry setup 可模拟恢复，原有角色随之回来。',
+    error: '新插画只在连接或本地存储异常时出现。点击 Retry setup 可模拟修复，再到 Codex 确认连接；原有角色随之回来。',
     'save-error': '演示一个少见意外：你点了暂停，但电脑暂时记不住（例如磁盘已满）。现在确实已经暂停；先别退出 Breather，否则下次打开可能又开始监测。这不是你的电脑正在报错。',
   };
   // Show the actual failed-action result immediately, using the same controls
@@ -87,9 +94,15 @@
     button.addEventListener('click', () => {
       document.querySelectorAll('[data-scene]').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
       selectedScene = button.dataset.scene;
+      signalButton.hidden = !['review-required', 'waiting'].includes(selectedScene);
+      signalButton.textContent = selectedScene === 'waiting' ? '模拟收到 Codex 消息' : '模拟已确认并发送消息';
       frame.src = '/app/index.html?scenario=' + selectedScene;
       hint.textContent = tips[button.dataset.scene];
     });
+  });
+  signalButton.addEventListener('click', () => {
+    frame.contentWindow.postMessage({ type: 'breather-preview-signal' }, location.origin);
+    signalButton.hidden = true;
   });
   window.addEventListener('message', event => {
     if (event.origin === location.origin && event.source === frame.contentWindow && event.data?.type === 'breather-preview') {

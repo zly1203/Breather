@@ -34,11 +34,23 @@ facts. The founder now uses both Claude Code and Codex.
   [Claude lifecycle reference](https://code.claude.com/docs/en/hooks#userpromptsubmit)
 - Local Codex now exposes lifecycle hooks, but new definitions require user
   trust. Cloud-orchestrated sessions do not run local command hooks. Local
-  Codex is the next bounded integration; cloud coverage is out of scope.
+  Codex is the current bounded integration; live acceptance is pending and
+  cloud coverage is out of scope.
   [Codex hooks](https://learn.chatgpt.com/docs/hooks),
   [execution scope](https://learn.chatgpt.com/docs/config-file/config-reference)
 
 The release sequence and explicit remaining gaps live in [STATUS.md](STATUS.md).
+
+### Codex-first execution decision (2026-12-14)
+
+The next build prioritizes local Codex. Do not launch Claude, inspect or modify
+its live settings, or require it for acceptance testing. Keep its adapter in
+source for later compatibility work. The Codex build uses the same research
+model, reminder messages, illustrations, typography, and compact layout.
+Hook installation, user trust, and an observed local signal are separate steps;
+an old Claude Start must never silently consent to Codex collection. Use the
+[official lifecycle and trust contract](https://learn.chatgpt.com/docs/hooks),
+not transcript parsing or a generalized integration platform.
 
 ## Original landscape research (historical)
 

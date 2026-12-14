@@ -1,7 +1,9 @@
 use crate::hook_install::{self, AuthToken};
 use crate::messages::get_reminder;
 use crate::rules::{character_state, claim_fatigue_reminder};
-use crate::state::{ActivityEventKind, EventOutcome, SaveError, SaveStatus, StateManager};
+use crate::state::{
+    ActivityEventKind, EventOutcome, MonitoringProvider, SaveError, SaveStatus, StateManager,
+};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State as AxumState},
@@ -31,6 +33,7 @@ const SENT_AT_HEADER_NAME: &str = "x-breather-sent-at";
 const NONCE_HEADER_NAME: &str = "x-breather-nonce";
 const AUTH_PROTOCOL_DOMAIN: &[u8] = b"breather-http-auth-v1";
 const EVENT_PAYLOAD_VERSION: u8 = 2;
+const CODEX_EVENT_PAYLOAD_VERSION: u8 = 3;
 const STATUS_AUTH_VERSION: u8 = 1;
 const AUTH_MAX_AGE_SECONDS: i64 = 30;
 const AUTH_MAX_FUTURE_SECONDS: i64 = 5;
@@ -203,7 +206,7 @@ pub async fn start_server(
             send_notification(
                 &app_handle,
                 "Breather setup needs attention",
-                "Breather could not secure its local Claude connection. Repair the Breather data folder, then reopen the app.",
+                "Breather could not secure its local connection. Repair the Breather data folder, then reopen the app.",
             );
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             app_handle.exit(1);
@@ -232,6 +235,7 @@ pub async fn start_server(
 #[serde(deny_unknown_fields)]
 struct HookEventPayload {
     v: u8,
+    provider: Option<MonitoringProvider>,
     event: ActivityEventKind,
     source_id: Option<String>,
     turn_id: Option<String>,
@@ -240,8 +244,27 @@ struct HookEventPayload {
 }
 
 impl HookEventPayload {
+    fn provider(&self) -> MonitoringProvider {
+        self.provider.unwrap_or(MonitoringProvider::Claude)
+    }
+
     fn is_valid(&self) -> bool {
-        self.v == EVENT_PAYLOAD_VERSION
+        let valid_protocol = match (self.v, self.provider) {
+            (EVENT_PAYLOAD_VERSION, None) => matches!(
+                self.event,
+                ActivityEventKind::UserPromptSubmit | ActivityEventKind::Stop
+            ),
+            (CODEX_EVENT_PAYLOAD_VERSION, Some(MonitoringProvider::Codex)) => {
+                self.source_id.is_some()
+                    && if self.event == ActivityEventKind::SessionEnd {
+                        self.turn_id.is_none()
+                    } else {
+                        self.turn_id.is_some()
+                    }
+            }
+            _ => false,
+        };
+        valid_protocol
             && self.source_id.as_deref().is_none_or(is_opaque_id)
             && self.turn_id.as_deref().is_none_or(is_opaque_id)
             && (self.turn_id.is_none() || self.source_id.is_some())
@@ -267,10 +290,22 @@ fn record_event_if_enabled(
     if !body.is_valid() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    Ok(state_mgr.record_event_when_enabled(
+    let provider = body.provider();
+    // Defense in depth: even identical externally supplied opaque IDs cannot
+    // collide with legacy Claude receipts or outstanding work.
+    let source_id = body.source_id.as_ref().map(|id| match provider {
+        MonitoringProvider::Claude => id.clone(),
+        MonitoringProvider::Codex => format!("codex:{id}"),
+    });
+    let turn_id = body.turn_id.as_ref().map(|id| match provider {
+        MonitoringProvider::Claude => id.clone(),
+        MonitoringProvider::Codex => format!("codex:{id}"),
+    });
+    Ok(state_mgr.record_provider_event_when_enabled(
+        provider,
         body.event,
-        body.source_id.as_deref(),
-        body.turn_id.as_deref(),
+        source_id.as_deref(),
+        turn_id.as_deref(),
     ))
 }
 
@@ -303,6 +338,9 @@ fn process_event_at(
     now: i64,
 ) -> Result<Option<EventOutcome>, StatusCode> {
     let body = authenticate_event_request_at(authenticator, headers, raw_body, now)?;
+    if body.provider() == MonitoringProvider::Codex {
+        state_mgr.observe_codex_signal();
+    }
     record_event_if_enabled(state_mgr, monitoring_enabled, &body)
 }
 
@@ -313,7 +351,7 @@ fn current_unix_seconds() -> i64 {
         .unwrap_or_default()
 }
 
-/// POST /event: called by the two privacy-minimized Claude lifecycle hooks.
+/// POST /event: called by privacy-minimized local lifecycle hooks.
 async fn handle_event(
     AxumState(server): AxumState<Arc<ServerState>>,
     Extension(authenticator): Extension<Arc<RequestAuthenticator>>,
@@ -335,7 +373,7 @@ async fn handle_event(
     };
 
     // Claiming and writing the cooldown happen under the same state lock.
-    // If several Claude windows finish together, at most one receives the
+    // If several coding windows finish together, at most one receives the
     // notification ticket.
     let reminder = outcome
         .should_check_fatigue
@@ -608,6 +646,175 @@ mod tests {
         .unwrap()
     }
 
+    fn codex_event_value(event: &str, nonce: &str) -> Value {
+        json!({
+            "v": 3,
+            "provider": "codex",
+            "event": event,
+            "source_id": "0123456789abcdef0123456789abcdef",
+            "turn_id": if event == "SessionEnd" { Value::Null } else { json!("abcdef0123456789abcdef0123456789") },
+            "sent_at": 1_700_000_000,
+            "nonce": nonce,
+        })
+    }
+
+    #[test]
+    fn codex_protocol_requires_explicit_provider_and_exact_lifecycle_identifiers() {
+        for event in ["UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"] {
+            let value = codex_event_value(event, "00000000000000000000000000000001");
+            let parsed: HookEventPayload = serde_json::from_value(value.clone()).unwrap();
+            assert!(parsed.is_valid());
+            for (field, replacement) in [
+                ("v", json!(2)),
+                ("provider", json!("claude")),
+                ("provider", Value::Null),
+                ("source_id", Value::Null),
+                ("source_id", json!("raw-session-id")),
+                (
+                    "turn_id",
+                    if event == "SessionEnd" {
+                        json!("abcdef0123456789abcdef0123456789")
+                    } else {
+                        Value::Null
+                    },
+                ),
+            ] {
+                let mut invalid = value.clone();
+                invalid[field] = replacement;
+                let parsed: HookEventPayload = serde_json::from_value(invalid).unwrap();
+                assert!(!parsed.is_valid(), "invalid {field} accepted for {event}");
+            }
+        }
+        for event in ["Interrupt", "SessionEnd"] {
+            let mut legacy: Value = serde_json::from_slice(&event_body(
+                1_700_000_000,
+                "00000000000000000000000000000002",
+            ))
+            .unwrap();
+            legacy["event"] = json!(event);
+            assert!(!serde_json::from_value::<HookEventPayload>(legacy)
+                .unwrap()
+                .is_valid());
+        }
+    }
+
+    #[test]
+    fn only_authenticated_codex_events_confirm_connection_even_while_paused() {
+        let now = 1_700_000_000;
+        let token = test_auth_token();
+        let authenticator = RequestAuthenticator::new(token.clone());
+        let manager = StateManager::with_data_dir(std::path::PathBuf::from("unused-signal-test"));
+        let enabled = AtomicBool::new(false);
+        let body = serde_json::to_vec(&codex_event_value(
+            "UserPromptSubmit",
+            "00000000000000000000000000000001",
+        ))
+        .unwrap();
+        assert!(process_event_at(
+            &manager,
+            &enabled,
+            &authenticator,
+            &HeaderMap::new(),
+            &body,
+            now
+        )
+        .is_err());
+        assert_eq!(manager.codex_signal_at(), None);
+        let mut malformed = codex_event_value("Stop", "00000000000000000000000000000002");
+        malformed["turn_id"] = Value::Null;
+        let malformed = serde_json::to_vec(&malformed).unwrap();
+        let headers = signature_headers(&token, "POST", "/event", &malformed);
+        assert!(process_event_at(
+            &manager,
+            &enabled,
+            &authenticator,
+            &headers,
+            &malformed,
+            now
+        )
+        .is_err());
+        assert_eq!(manager.codex_signal_at(), None);
+
+        let headers = signature_headers(&token, "POST", "/event", &body);
+        assert!(
+            process_event_at(&manager, &enabled, &authenticator, &headers, &body, now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(manager.codex_signal_at().is_some());
+        assert!(manager.state.lock().unwrap().current_session.is_none());
+        assert!(manager
+            .state
+            .lock()
+            .unwrap()
+            .recent_terminal_receipts
+            .is_empty());
+        manager.reset_codex_signal();
+        let legacy = event_body(now, "00000000000000000000000000000003");
+        let headers = signature_headers(&token, "POST", "/event", &legacy);
+        assert!(
+            process_event_at(&manager, &enabled, &authenticator, &headers, &legacy, now)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(manager.codex_signal_at(), None);
+    }
+
+    #[test]
+    fn inactive_claude_events_are_ignored_and_codex_ids_cannot_close_legacy_turns() {
+        let manager = StateManager::with_data_dir(std::path::PathBuf::from("unused-provider-test"));
+        manager.state.lock().unwrap().monitoring_enabled = true;
+        let enabled = AtomicBool::new(true);
+        let legacy: HookEventPayload = serde_json::from_slice(&event_body(
+            1_700_000_000,
+            "00000000000000000000000000000001",
+        ))
+        .unwrap();
+        assert!(record_event_if_enabled(&manager, &enabled, &legacy)
+            .unwrap()
+            .is_none());
+        assert!(manager.state.lock().unwrap().current_session.is_none());
+
+        manager.record_event_at(
+            ActivityEventKind::UserPromptSubmit,
+            legacy.source_id.as_deref(),
+            legacy.turn_id.as_deref(),
+            chrono::Utc::now().timestamp_millis(),
+        );
+        let codex: HookEventPayload = serde_json::from_value(codex_event_value(
+            "UserPromptSubmit",
+            "00000000000000000000000000000002",
+        ))
+        .unwrap();
+        assert!(
+            record_event_if_enabled(&manager, &enabled, &codex)
+                .unwrap()
+                .unwrap()
+                .accepted
+        );
+        {
+            let state = manager.state.lock().unwrap();
+            let session = state.current_session.as_ref().unwrap();
+            assert_eq!(session.interaction_count, 2);
+            assert_eq!(session.in_flight.len(), 2);
+            assert!(session.in_flight[1]
+                .source_id
+                .as_deref()
+                .unwrap()
+                .starts_with("codex:"));
+        }
+        let codex_stop: HookEventPayload = serde_json::from_value(codex_event_value(
+            "Stop",
+            "00000000000000000000000000000003",
+        ))
+        .unwrap();
+        record_event_if_enabled(&manager, &enabled, &codex_stop).unwrap();
+        let state = manager.state.lock().unwrap();
+        let session = state.current_session.as_ref().unwrap();
+        assert_eq!(session.in_flight.len(), 1);
+        assert_eq!(session.in_flight[0].source_id, legacy.source_id);
+    }
+
     fn status_headers(
         token: &crate::hook_install::AuthToken,
         sent_at: i64,
@@ -696,6 +903,7 @@ mod tests {
         let monitoring_enabled = AtomicBool::new(false);
         let body = HookEventPayload {
             v: 2,
+            provider: None,
             event: ActivityEventKind::UserPromptSubmit,
             source_id: Some("0123456789abcdef0123456789abcdef".into()),
             turn_id: Some("abcdef0123456789abcdef0123456789".into()),
@@ -712,9 +920,11 @@ mod tests {
     #[test]
     fn durable_monitoring_gate_wins_over_a_stale_atomic_flag() {
         let state_mgr = StateManager::with_data_dir(std::path::PathBuf::from("unused-test-dir"));
+        state_mgr.state.lock().unwrap().monitoring_provider = MonitoringProvider::Claude;
         let monitoring_enabled = AtomicBool::new(true);
         let body = HookEventPayload {
             v: 2,
+            provider: None,
             event: ActivityEventKind::UserPromptSubmit,
             source_id: Some("0123456789abcdef0123456789abcdef".into()),
             turn_id: Some("abcdef0123456789abcdef0123456789".into()),
@@ -741,6 +951,7 @@ mod tests {
         let authenticator = RequestAuthenticator::new(token.clone());
         let state_mgr = StateManager::with_data_dir(std::path::PathBuf::from("unused-test-dir"));
         state_mgr.state.lock().unwrap().monitoring_enabled = true;
+        state_mgr.state.lock().unwrap().monitoring_provider = MonitoringProvider::Claude;
         let monitoring_enabled = AtomicBool::new(true);
 
         let bounded_authenticator = RequestAuthenticator::new(token.clone());

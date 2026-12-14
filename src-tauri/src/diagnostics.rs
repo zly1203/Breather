@@ -40,10 +40,13 @@ pub(crate) enum DiagnosticEvent {
     StatePersistenceUnavailable,
     HookSetupReady,
     HookSetupClaudeUnavailable,
+    HookSetupCodexUnavailable,
+    HookReviewRequired,
     HookSetupFailed,
     MonitoringEnabled,
     MonitoringPaused,
     ClaudeDisconnected,
+    CodexDisconnected,
     ActivityCleared,
     DiagnosticExportCreated,
 }
@@ -68,10 +71,13 @@ enum DiagnosticEventName {
     StatePersistenceUnavailable,
     HookSetupReady,
     HookSetupClaudeUnavailable,
+    HookSetupCodexUnavailable,
+    HookReviewRequired,
     HookSetupFailed,
     MonitoringEnabled,
     MonitoringPaused,
     ClaudeDisconnected,
+    CodexDisconnected,
     ActivityCleared,
     DiagnosticExportCreated,
 }
@@ -215,6 +221,20 @@ impl DiagnosticEvent {
                 outcome: Outcome::Unavailable,
                 error_code: None,
             },
+            Self::HookSetupCodexUnavailable => EventSpecification {
+                level: Level::Info,
+                name: Name::HookSetupCodexUnavailable,
+                component: Component::HookSetup,
+                outcome: Outcome::Unavailable,
+                error_code: None,
+            },
+            Self::HookReviewRequired => EventSpecification {
+                level: Level::Info,
+                name: Name::HookReviewRequired,
+                component: Component::HookSetup,
+                outcome: Outcome::Started,
+                error_code: None,
+            },
             Self::HookSetupFailed => EventSpecification {
                 level: Level::Error,
                 name: Name::HookSetupFailed,
@@ -239,6 +259,13 @@ impl DiagnosticEvent {
             Self::ClaudeDisconnected => EventSpecification {
                 level: Level::Info,
                 name: Name::ClaudeDisconnected,
+                component: Component::HookSetup,
+                outcome: Outcome::Succeeded,
+                error_code: None,
+            },
+            Self::CodexDisconnected => EventSpecification {
+                level: Level::Info,
+                name: Name::CodexDisconnected,
                 component: Component::HookSetup,
                 outcome: Outcome::Succeeded,
                 error_code: None,
@@ -318,10 +345,15 @@ impl StoredDiagnosticEvent {
             DiagnosticEventName::HookSetupClaudeUnavailable => {
                 DiagnosticEvent::HookSetupClaudeUnavailable
             }
+            DiagnosticEventName::HookSetupCodexUnavailable => {
+                DiagnosticEvent::HookSetupCodexUnavailable
+            }
+            DiagnosticEventName::HookReviewRequired => DiagnosticEvent::HookReviewRequired,
             DiagnosticEventName::HookSetupFailed => DiagnosticEvent::HookSetupFailed,
             DiagnosticEventName::MonitoringEnabled => DiagnosticEvent::MonitoringEnabled,
             DiagnosticEventName::MonitoringPaused => DiagnosticEvent::MonitoringPaused,
             DiagnosticEventName::ClaudeDisconnected => DiagnosticEvent::ClaudeDisconnected,
+            DiagnosticEventName::CodexDisconnected => DiagnosticEvent::CodexDisconnected,
             DiagnosticEventName::ActivityCleared => DiagnosticEvent::ActivityCleared,
             DiagnosticEventName::DiagnosticExportCreated => {
                 DiagnosticEvent::DiagnosticExportCreated
@@ -401,6 +433,7 @@ struct ExportPrivacy {
     contains_prompt_content: bool,
     contains_file_or_project_paths: bool,
     contains_claude_session_identifiers: bool,
+    contains_codex_session_identifiers: bool,
     contains_raw_application_logs: bool,
     uploaded_automatically: bool,
 }

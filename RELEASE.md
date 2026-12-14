@@ -23,6 +23,7 @@ GitHub Release, or modifies an Apple account.
 
 5. Protect `main`, require the CI jobs, and limit release-workflow approval and
    secret access to trusted maintainers.
+   Enable the repository Dependency graph so the dependency-review job can run.
    Keep recovery copies of signing material in a secure credential vault, not
    in the repository, issue tracker, or ordinary cloud drive.
 6. Enable GitHub private vulnerability reporting, confirm the public publisher
@@ -40,9 +41,10 @@ App Store, and ad-hoc signatures are not public-release substitutes.
 ## Release preparation
 
 The December restart identified new platform-compatibility work. Complete
-the bounded dual-tool milestone in [STATUS.md](STATUS.md) before presenting
-this snapshot as the mixed Claude/Codex product. A passing local unit suite
-alone is not evidence of provider compatibility.
+the Codex-first milestone in [STATUS.md](STATUS.md). Live Claude and mixed-tool
+testing are deferred; do not launch Claude as part of this acceptance run.
+Do not present this build as mixed-provider support. A passing local unit suite
+alone is not evidence of real Codex compatibility or hook trust.
 
 1. Choose a semantic version. Update all four version declarations together:
    `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, and
@@ -70,7 +72,7 @@ alone is not evidence of provider compatibility.
    This is a local command environment choice, not a hard-coded CI SDK path.
 
 4. Review the full diff. Confirm no release credential, local path, user data,
-   generated state, or unrelated Claude setting is present.
+   generated state, or unrelated provider setting is present.
 5. Merge only after CI and human review are complete.
 
 ## Build a candidate
@@ -114,15 +116,16 @@ Record an owner, date, and evidence link for every item.
 - [ ] Fresh install, upgrade from public 0.1.0, reinstall, and uninstall pass.
 - [ ] Two or more projects, simultaneous completions, duplicates, missing IDs,
       out-of-order lifecycle events, and multiple app instances pass.
-- [ ] Supported Claude and local Codex versions are recorded. Hook trust,
+- [ ] Supported local Codex versions are recorded. Hook trust,
       API failure, interruption, automatic turns, long background work, and
-      mixed-provider overlap behave as documented. Cloud coverage is not implied.
+      parallel local tasks behave as documented. Cloud or mixed-provider coverage is not implied.
+      Claude is not launched and its configuration is not accessed or modified.
 - [ ] Five-, fifteen-, thirty-, and ninety-minute boundaries pass.
 - [ ] Sleep/wake, midnight, daylight-saving change, and wall-clock rollback pass.
 - [ ] Disk full, permissions failure, malformed JSON, unsafe link/file type,
       crash during persistence, and port collision recover without data loss or
-      interference with Claude.
-- [ ] Notification denied, Claude absent, Hook conflict, offline operation, and
+      interference with Codex.
+- [ ] Notification denied, Codex absent, untrusted/disabled hooks, offline operation, and
       a missed hot reload have understandable recovery paths.
 - [ ] A 24-hour soak with high event volume shows bounded memory, disk, logs,
       and notifications.
@@ -141,7 +144,7 @@ Record an owner, date, and evidence link for every item.
 ## Beta and publication
 
 Give the signed candidate to 5-10 consenting testers for at least three days,
-preferably a full work week. Stop the rollout for data loss, Claude settings
+preferably a full work week. Stop the rollout for data loss, provider settings
 damage, reminder storms, inability to pause, forged local events, private data
 in diagnostics, or a reproducible crash in normal use.
 

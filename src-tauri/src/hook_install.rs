@@ -189,7 +189,7 @@ impl<'de> Visitor<'de> for StrictJsonVisitor {
     }
 }
 
-fn parse_strict_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+pub(crate) fn parse_strict_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     validate_json_numbers_losslessly(bytes)?;
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let StrictJson(value) = StrictJson::deserialize(&mut deserializer)?;
@@ -243,13 +243,13 @@ fn validate_json_numbers_losslessly(bytes: &[u8]) -> Result<(), serde_json::Erro
 }
 
 #[cfg(unix)]
-struct AnchoredDir {
+pub(crate) struct AnchoredDir {
     file: fs::File,
 }
 
 #[cfg(unix)]
 impl AnchoredDir {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -321,7 +321,7 @@ impl AnchoredDir {
         Ok(unsafe { fs::File::from_raw_fd(fd) })
     }
 
-    fn read(&self, name: &OsStr) -> io::Result<(Vec<u8>, fs::Metadata)> {
+    pub(crate) fn read(&self, name: &OsStr) -> io::Result<(Vec<u8>, fs::Metadata)> {
         use std::io::Read;
         let mut file = self.open_file(name)?;
         let metadata = file.metadata()?;
@@ -440,7 +440,7 @@ unsafe fn errno_location() -> *mut libc::c_int {
 }
 
 #[cfg(unix)]
-fn entry_name(path: &Path) -> io::Result<&OsStr> {
+pub(crate) fn entry_name(path: &Path) -> io::Result<&OsStr> {
     path.file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))
 }
@@ -694,6 +694,47 @@ fn write_hook_script_with_after_open<F>(hook_path: &Path, after_open: F) -> std:
 where
     F: FnOnce() -> io::Result<()>,
 {
+    write_managed_hook_script_with_after_open(
+        hook_path,
+        HOOK_SCRIPT,
+        &[
+            LEGACY_HOOK_SCRIPT,
+            LEGACY_P0_HOOK_SCRIPT,
+            LEGACY_PRE_AUTH_HOOK_SCRIPT,
+            LEGACY_AUTH_V1_HOOK_SCRIPT,
+            LEGACY_AUTH_V2_HOOK_SCRIPT,
+        ],
+        after_open,
+    )
+}
+
+/// Share the audited file-replacement path without sharing provider settings.
+pub(crate) fn write_managed_hook_script(hook_path: &Path, script: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let directory =
+            AnchoredDir::open_or_create(hook_path.parent().unwrap_or_else(|| Path::new(".")))?;
+        if let Ok((bytes, metadata)) = directory.read(entry_name(hook_path)?) {
+            if bytes == script.as_bytes()
+                && metadata.mode() & 0o7777 == 0o755
+                && metadata.uid() == unsafe { libc::geteuid() }
+            {
+                return Ok(());
+            }
+        }
+    }
+    write_managed_hook_script_with_after_open(hook_path, script, &[], || Ok(()))
+}
+
+fn write_managed_hook_script_with_after_open<F>(
+    hook_path: &Path,
+    script: &str,
+    legacy_scripts: &[&str],
+    after_open: F,
+) -> io::Result<()>
+where
+    F: FnOnce() -> io::Result<()>,
+{
     #[cfg(not(unix))]
     return Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -708,12 +749,10 @@ where
         let hook_name = entry_name(hook_path)?;
         let existing = match directory.read(hook_name) {
             Ok((bytes, metadata)) => {
-                if bytes != HOOK_SCRIPT.as_bytes()
-                    && bytes != LEGACY_HOOK_SCRIPT.as_bytes()
-                    && bytes != LEGACY_P0_HOOK_SCRIPT.as_bytes()
-                    && bytes != LEGACY_PRE_AUTH_HOOK_SCRIPT.as_bytes()
-                    && bytes != LEGACY_AUTH_V1_HOOK_SCRIPT.as_bytes()
-                    && bytes != LEGACY_AUTH_V2_HOOK_SCRIPT.as_bytes()
+                if bytes != script.as_bytes()
+                    && !legacy_scripts
+                        .iter()
+                        .any(|legacy| bytes == legacy.as_bytes())
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -729,7 +768,7 @@ where
         let temp_name = unique_entry_name(hook_name, "tmp")?;
         let mut temp = directory.create_new_file(&temp_name, 0o755)?;
         let result = (|| {
-            temp.write_all(HOOK_SCRIPT.as_bytes())?;
+            temp.write_all(script.as_bytes())?;
             #[cfg(unix)]
             temp.set_permissions({
                 use std::os::unix::fs::PermissionsExt;
@@ -1185,7 +1224,7 @@ enum ShellLexeme {
 /// Returns true only when `path` occupies an executable-command position in
 /// one of the shell command's top-level segments. Arguments, assignment
 /// values, redirection targets, and similarly prefixed paths do not match.
-fn command_targets_path_in_any_segment(command: &str, path: &str) -> bool {
+pub(crate) fn command_targets_path_in_any_segment(command: &str, path: &str) -> bool {
     let lexemes = shell_lexemes(command);
     let mut segment_start = 0;
 
@@ -1323,11 +1362,11 @@ fn shell_lexemes(command: &str) -> Vec<ShellLexeme> {
     lexemes
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn command_targets_path(command: &str, path: &str) -> bool {
+pub(crate) fn command_targets_path(command: &str, path: &str) -> bool {
     if exact_unquoted_command_path(command, path) {
         return true;
     }
@@ -1437,7 +1476,7 @@ fn shell_tokens(command: &str) -> Vec<String> {
     tokens
 }
 
-fn replace_settings<F>(
+pub(crate) fn replace_settings<F>(
     directory: &AnchoredDir,
     name: &OsStr,
     expected: Option<&[u8]>,
@@ -1587,7 +1626,10 @@ fn restore_recovery_without_overwrite(
     }
 }
 
-fn recover_interrupted_settings_write(directory: &AnchoredDir, name: &OsStr) -> io::Result<()> {
+pub(crate) fn recover_interrupted_settings_write(
+    directory: &AnchoredDir,
+    name: &OsStr,
+) -> io::Result<()> {
     let recoveries = recovery_files(directory, name)?;
     if recoveries.is_empty() {
         return Ok(());

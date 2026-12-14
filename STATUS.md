@@ -6,9 +6,14 @@
 
 ## Easy product review
 
+Current source: **Codex-first**, not a released app. The desktop entrypoints
+do not launch Claude, inspect its settings, or install its hooks. The previous
+Claude compatibility code is retained for later work. Real integration and
+native notification acceptance are still pending.
+
 Run `npm run preview`, then open `http://127.0.0.1:18743` on this Mac.
 The review page serves the actual `ui/` files in a 320×420 frame with simulated
-data and selectable states: first Start, monitoring with/without activity,
+data and selectable states: first Start, Codex hook review, monitoring with/without activity,
 tired, Paused, setup error, and a pause-problem demonstration that opens the
 actual failed-action result immediately. Buttons and the slider are interactive. Scenario
 selection resets the example, so destructive controls affect only sample data.
@@ -20,7 +25,7 @@ typography, tone, and compact no-scroll layout. Changes may improve clarity,
 accessibility, feedback, and interaction without redesigning the app. Preview
 navigation and progress notes sit outside the app and are not shipping UI.
 
-This preview is not a completed dual-tool or signed release. Completed and
+This preview is not proof of live integration or a signed release. Completed and
 remaining work is shown next to it and tracked below.
 
 ### Preview feedback follow-up
@@ -55,8 +60,9 @@ remaining work is shown next to it and tracked below.
   working tree. They were not a verified signed public release.
 - December restart: checked current primary sources, fixed notification
   cancellation and small UX issues, and revalidated the local build. The user
-  confirmed using both Claude Code and Codex. The next product milestone is
-  bounded local dual-tool support, not a broad platform rewrite.
+  confirmed using both Claude Code and Codex, then prioritized Codex-only work.
+  Live Claude and mixed-provider testing are deferred, not prerequisites for
+  this milestone.
 
 Keep: a gentle companion, local privacy, one person/one timeline, the existing
 research-inspired five-dimension model and reminder text, a 320×420 no-scroll
@@ -64,7 +70,7 @@ window, and direct Start/Pause controls. The model estimates tool-use rhythm;
 it does not measure human attention or diagnose fatigue. See [CONTEXT.md](CONTEXT.md)
 for the dated competitive and evidence review.
 
-## Implemented in this checkpoint
+## Foundation checkpoint (before Codex-first integration)
 
 - Explicit first-use Start gate with setup status and safe retry.
 - Durable Start/Pause/Resume preferences; paused monitoring stays paused after
@@ -104,7 +110,7 @@ for the dated competitive and evidence review.
 - Node 24 CI and Node 22+ developer CLI requirement, replacing EOL Node 18/20
   support declarations.
 
-## Verification on 2026-12-14
+## Foundation verification on 2026-12-14
 
 - Rust tests: 172 passed, including queued-notification invalidation and
   Pause/Resume generation boundaries.
@@ -122,38 +128,86 @@ for the dated competitive and evidence review.
   linker. Checks/build succeeded with the already-installed compatible SDK:
   `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`.
 - Local Node tests ran on the existing Node 20.19.4 installation. The updated
-  Node 24 CI and Rust advisory job still need a fresh hosted run.
+  Node 24 CI and Rust advisory checks had not yet run at this checkpoint.
+
+## Codex-first implementation on 2026-12-14
+
+- A dedicated Codex adapter handles Submit, Stop, Interrupt, and SessionEnd.
+  It sends only authenticated anonymous metadata to loopback, never model
+  requests, conversation context, or transcripts. Stop returns neutral JSON;
+  the other events produce no output. Failures do not block the coding task.
+- Setup writes only Codex's own user hooks file, preserves unrelated entries,
+  supports custom `CODEX_HOME`, and never grants hook trust. The app distinguishes
+  installed configuration from a fresh authenticated signal. First collection
+  still requires Start; an old Claude Start is not inherited.
+- State schema 3 preserves v2 totals, namespaces Codex IDs, matches exact
+  session/turn pairs, and keeps a bounded set of terminal receipts to avoid
+  reopening finished turns. Interrupt/SessionEnd never trigger reminders.
+- The old research thresholds, scoring weights, reminder message pools,
+  illustrations, font, palette, and 320×420 layout are unchanged. Help and
+  setup wording now refer to Codex; no extra provider-selection UI was added.
+- Independent source review found a Stop output-contract mismatch; the adapter
+  was corrected to return `{}` rather than injecting a message or decision.
+- UI verification: the review → observed signal → Ready → explicit Start
+  journey passed in the isolated preview. Main and Help both measured exactly
+  320×420 without scrolling or overflow. A subsequent copy-only refinement
+  distinguishes returning users (Waiting for Codex) from first-use setup;
+  UI tests passed, but the browser was unavailable for a second visual check.
+- Final local checks: 197 Rust tests and 195 Node tests passed; the latter ran
+  on bundled Node 24.22.3. Strict all-target/all-feature Clippy, formatting,
+  repository policy, and whitespace checks passed. The Apple-silicon debug
+  build passed with `--no-bundle`; no installable bundle was produced.
+- Test discovery is now restricted to `tests/*.test.js`. A default recursive
+  Node scan raced with transient Cargo build files; the explicit test scope
+  prevents that build-artifact discovery failure.
+- No native app launch, provider configuration installation, or model test
+  conversation was performed. Local Codex CLI/app versions were read only.
+- GitHub work is in [draft PR #1](https://github.com/zly1203/Breather/pull/1),
+  on `codex/0.2.0-checkpoint`; `main` and public v0.1.0 are not changed.
+- Hosted preflight exposed a retired macOS 14 runner and an outdated advisory
+  parser. These are updated to macOS 15 and cargo-audit 0.22.2. Dependency review
+  remains blocked until the repository's Dependency graph is enabled; checks
+  are not being disabled or reported as passing.
+- The working advisory checker now reports **10 vulnerability matches and 22
+  allowed warnings** in the unchanged Rust dependency lockfile. This is a
+  scanner result, not a conclusion that all affect macOS runtime. Triage and
+  necessary upgrades are a release blocker; do not publish or install this as
+  a finished build. Evidence: [hosted advisory job](https://github.com/zly1203/Breather/actions/runs/49294184332/job/151669103079).
+  The hosted macOS test job was still queued when this checkpoint was recorded.
 
 ## Close-out sequence and acceptance criteria
 
 1. **Current implementation checkpoint:** the December fixes and checks above
    are complete. Preserve this checkpoint; do not confuse an earlier
    installed app or old test count with this snapshot.
-2. **Codex-first local compatibility:** next implementation milestone. Do not
+2. **Codex-first acceptance:** address the dependency-advisory gate first, then
+   perform native acceptance with the user. Do not
    launch Claude, change its live settings, or require it for testing. Preserve
    its existing compatibility code; mixed-provider live acceptance is deferred.
    - One shared fatigue engine, with small provider-specific lifecycle adapters
      and provider-namespaced anonymous IDs. No transcript parsing.
    - Codex uses `turn_id`; Claude uses `prompt_id`. Codex connection must
      distinguish configuration, required Hook trust, and observed events.
-   - Failure/interruption closes a matched turn without creating a reminder.
-     Register only events supported by the installed provider version.
+   - Interrupt/session end closes matched activity without creating a reminder.
+     Missing terminal events, including some errors, use the safety cap. Verify
+     the installed provider's events rather than claiming all failures are observable.
    - Check current automatic-submit behavior, long background tasks, sleep/wake,
      and user absence. Do not advertise human-only counts or precise attention
      time without reliable signals. Keep this gap explicit instead of silently
      discarding the research model.
    - Cloud-orchestrated Codex, remote-only Claude, other editors, accounts,
      telemetry, billing, and a generalized adapter framework are deferred.
-   - Pass a real submit/complete/cancel cycle in each supported local tool and
-     mixed parallel sessions; paused or untrusted integrations must not claim
-     active collection. Current code still supports Claude Submit/Stop only.
+   - Pass a real Codex submit/complete/cancel cycle and parallel local tasks;
+     paused or untrusted integration must not claim active collection. Review
+     hook trust explicitly with the user. No live Claude testing in this phase.
 3. **Signed beta and release:** run hosted checks, finish the release gates
    below, then test with 5–10 people for 3–5 working days. Ask whether setup
    worked, reminders were well timed, and they want to keep it running. Collect
    voluntary feedback and explicitly shared diagnostics; do not add accounts
    or remote analytics just to run the beta. Publish only after blockers close.
 
-The next coding task is step 2. Do not add unrelated features before this loop
+The next product task is the dependency gate, followed by step 2's live Codex
+acceptance. Do not add unrelated features before this loop
 is working and testable. Completing step 1 alone is not public-release readiness.
 
 ## Not released yet

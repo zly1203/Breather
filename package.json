@@ -11,11 +11,12 @@
   ],
   "scripts": {
     "preview": "node tools/preview.cjs",
-    "test": "node --test",
+    "test": "node --test tests/*.test.js",
     "tauri": "tauri"
   },
   "keywords": [
     "claude-code",
+    "codex",
     "ai-coding",
     "break-reminder",
     "wellbeing",

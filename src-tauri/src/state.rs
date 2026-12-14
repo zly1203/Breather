@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     Mutex,
 };
 
@@ -47,7 +47,7 @@ static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static NEXT_LEGACY_EVENT_ID: AtomicU64 = AtomicU64::new(0);
 const STATE_FILE_NAME: &str = "state.json";
-const CURRENT_SCHEMA_VERSION: u32 = 2;
+const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 const fn legacy_schema_version() -> u32 {
     1
@@ -146,9 +146,16 @@ pub struct AppState {
     /// onboarding and avoids treating webview localStorage as authority.
     pub monitoring_configured: bool,
     pub monitoring_enabled: bool,
+    /// Missing provider fields belong to older Claude-only installations.
+    #[serde(default)]
+    pub monitoring_provider: MonitoringProvider,
     /// A deliberate Disconnect is different from Pause: Breather must not
     /// silently reinstall its Claude hooks on the next launch.
     pub claude_disconnected: bool,
+    pub codex_disconnected: bool,
+    /// Bounded terminal receipts also cover a completion arriving before its
+    /// Submit, including when no work block exists yet.
+    pub recent_terminal_receipts: Vec<EventReceipt>,
     /// Start of an explicit Pause/Disconnect interval that has not yet been
     /// reconciled by the next accepted Submit. This prevents disabled time
     /// from being backfilled as active work while preserving the research
@@ -158,12 +165,33 @@ pub struct AppState {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MonitoringProvider {
+    #[default]
+    Claude,
+    Codex,
+}
+
+impl AppState {
+    pub fn selected_provider_disconnected(&self) -> bool {
+        match self.monitoring_provider {
+            MonitoringProvider::Claude => self.claude_disconnected,
+            MonitoringProvider::Codex => self.codex_disconnected,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActivityEventKind {
     #[serde(rename = "UserPromptSubmit")]
     UserPromptSubmit,
     #[serde(rename = "Stop")]
     Stop,
+    #[serde(rename = "Interrupt")]
+    Interrupt,
+    #[serde(rename = "SessionEnd")]
+    SessionEnd,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -232,7 +260,10 @@ impl Default for AppState {
             intensity: 50,
             monitoring_configured: false,
             monitoring_enabled: false,
+            monitoring_provider: MonitoringProvider::Codex,
             claude_disconnected: false,
+            codex_disconnected: false,
+            recent_terminal_receipts: Vec::new(),
             monitoring_inactive_since: None,
             extra: serde_json::Map::new(),
         }
@@ -241,6 +272,7 @@ impl Default for AppState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct MonitoringPreference {
+    pub provider: MonitoringProvider,
     pub configured: bool,
     pub enabled: bool,
     pub disconnected: bool,
@@ -273,6 +305,8 @@ pub struct StateManager {
     // Runtime tickets are invalidated at every explicit stop boundary, even
     // if the user resumes before an already queued notification runs.
     monitoring_generation: AtomicU64,
+    // Process-local connection evidence, never persisted or exported.
+    codex_signal_at: AtomicI64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,6 +498,7 @@ impl StateManager {
             dirty: AtomicBool::new(false),
             save_failure_reported: AtomicBool::new(false),
             monitoring_generation: AtomicU64::new(0),
+            codex_signal_at: AtomicI64::new(0),
         }
     }
 
@@ -630,7 +665,7 @@ impl StateManager {
         let state = self.state.lock().unwrap();
         if self.monitoring_generation() != generation
             || !state.monitoring_enabled
-            || state.claude_disconnected
+            || state.selected_provider_disconnected()
         {
             return false;
         }
@@ -642,6 +677,7 @@ impl StateManager {
     /// This closes the Pause race where an HTTP request could observe an old
     /// atomic flag, wait for the state lock, and otherwise record after Pause
     /// had already completed.
+    #[cfg(test)]
     pub fn record_event_when_enabled(
         &self,
         kind: ActivityEventKind,
@@ -649,11 +685,43 @@ impl StateManager {
         turn_id: Option<&str>,
     ) -> Option<EventOutcome> {
         let mut state = self.state.lock().unwrap();
-        if !state.monitoring_enabled || state.claude_disconnected {
+        if !state.monitoring_enabled || state.selected_provider_disconnected() {
             return None;
         }
         let now = now_ms();
         Some(self.record_event_locked(&mut state, kind, source_id, turn_id, now))
+    }
+
+    pub fn record_provider_event_when_enabled(
+        &self,
+        provider: MonitoringProvider,
+        kind: ActivityEventKind,
+        source_id: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> Option<EventOutcome> {
+        let mut state = self.state.lock().unwrap();
+        if state.monitoring_provider != provider
+            || !state.monitoring_enabled
+            || state.selected_provider_disconnected()
+        {
+            return None;
+        }
+        Some(self.record_event_locked(&mut state, kind, source_id, turn_id, now_ms()))
+    }
+
+    /// Called only after the local server authenticates a valid Codex event.
+    /// A paused app can confirm its connection without recording work.
+    pub(crate) fn observe_codex_signal(&self) {
+        self.codex_signal_at.store(now_ms(), Ordering::Release);
+    }
+
+    pub fn codex_signal_at(&self) -> Option<i64> {
+        let timestamp = self.codex_signal_at.load(Ordering::Acquire);
+        (timestamp > 0).then_some(timestamp)
+    }
+
+    pub fn reset_codex_signal(&self) {
+        self.codex_signal_at.store(0, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -681,7 +749,13 @@ impl StateManager {
         }
         ensure_today_date(state, now);
 
-        let changed = expire_stale_turns(state, now);
+        let mut changed = expire_stale_turns(state, now);
+        let previous_receipts = state.recent_terminal_receipts.len();
+        state.recent_terminal_receipts.retain(|receipt| {
+            now.checked_sub(receipt.received_at)
+                .is_some_and(|elapsed| (0..=MAX_TURN_MS).contains(&elapsed))
+        });
+        changed |= previous_receipts != state.recent_terminal_receipts.len();
         if event_was_seen(state, kind, source_id, turn_id, now) {
             if changed {
                 self.dirty.store(true, Ordering::Release);
@@ -775,29 +849,59 @@ impl StateManager {
                     should_check_fatigue: false,
                 }
             }
-            ActivityEventKind::Stop => {
-                if state.current_session.is_none() {
-                    if changed {
-                        self.dirty.store(true, Ordering::Release);
-                    }
+            ActivityEventKind::Stop
+            | ActivityEventKind::Interrupt
+            | ActivityEventKind::SessionEnd => {
+                if kind == ActivityEventKind::SessionEnd && source_id.is_none() {
                     return EventOutcome::ignored();
                 }
+                push_terminal_receipt(state, kind, source_id, turn_id, now);
+                if state.current_session.is_none() {
+                    self.dirty.store(true, Ordering::Release);
+                    return EventOutcome {
+                        accepted: true,
+                        ..EventOutcome::ignored()
+                    };
+                }
 
-                let (matched, became_idle, segment_start, suppress) = {
+                let (matched, became_idle, segment_start, suppress, ended_turns) = {
                     let session = state.current_session.as_mut().unwrap();
-                    let matched_index = matching_turn_index(session, source_id, turn_id);
-                    let matched = matched_index.is_some();
-                    if let Some(index) = matched_index {
-                        session.in_flight.remove(index);
+                    let mut ended_turns = Vec::new();
+                    if kind == ActivityEventKind::SessionEnd {
+                        session.in_flight.retain(|turn| {
+                            if turn.source_id.as_deref() == source_id {
+                                ended_turns.push(turn.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    } else if let Some(index) = matching_turn_index(session, source_id, turn_id) {
+                        ended_turns.push(session.in_flight.remove(index));
                     }
+                    let matched = !ended_turns.is_empty();
                     let became_idle = matched && session.in_flight.is_empty();
                     let segment_start = became_idle
                         .then(|| session.active_segment_started_at.take())
                         .flatten();
                     let suppress = session.suppress_reminders_until_idle;
-                    push_event_receipt(session, kind, source_id, turn_id, now);
-                    (matched, became_idle, segment_start, suppress)
+                    if kind == ActivityEventKind::Stop {
+                        push_event_receipt(session, kind, source_id, turn_id, now);
+                    }
+                    (matched, became_idle, segment_start, suppress, ended_turns)
                 };
+
+                if kind == ActivityEventKind::SessionEnd {
+                    for turn in ended_turns {
+                        push_terminal_receipt(
+                            state,
+                            kind,
+                            turn.source_id.as_deref(),
+                            turn.turn_id.as_deref(),
+                            now,
+                        );
+                    }
+                }
 
                 if let Some(start) = segment_start {
                     credit_active_interval(state, start, now);
@@ -824,7 +928,9 @@ impl StateManager {
                     // must not interrupt someone who is already resting.
                     // One completed batch gets grace, but overlapping Claude
                     // windows cannot stretch it beyond the original baseline.
-                    should_check_fatigue: matched && (!suppress || grace_has_reached_baseline),
+                    should_check_fatigue: kind == ActivityEventKind::Stop
+                        && matched
+                        && (!suppress || grace_has_reached_baseline),
                 }
             }
         }
@@ -881,9 +987,10 @@ impl StateManager {
     pub fn monitoring_preference(&self) -> MonitoringPreference {
         let state = self.state.lock().unwrap();
         MonitoringPreference {
+            provider: state.monitoring_provider,
             configured: state.monitoring_configured,
             enabled: state.monitoring_enabled,
-            disconnected: state.claude_disconnected,
+            disconnected: state.selected_provider_disconnected(),
         }
     }
 
@@ -893,24 +1000,6 @@ impl StateManager {
             write_pending: self.dirty.load(Ordering::Acquire),
             recent_failure: self.save_failure_reported.load(Ordering::Acquire),
         }
-    }
-
-    /// Most recent lifecycle signal time for local support UI only. No source
-    /// or turn identifier leaves state and the value is never sent remotely.
-    pub fn last_signal_at(&self) -> Option<i64> {
-        let state = self.state.lock().unwrap();
-        let current = state.current_session.as_ref().and_then(|session| {
-            session
-                .recent_event_receipts
-                .iter()
-                .map(|receipt| receipt.received_at)
-                .max()
-        });
-        let completed = state
-            .last_session_summary
-            .as_ref()
-            .map(|summary| summary.end_time);
-        current.into_iter().chain(completed).max()
     }
 
     /// Check if the current session has gone stale. If so, close it and return summary.
@@ -999,12 +1088,16 @@ impl StateManager {
 
         if enabled {
             state.monitoring_configured = true;
-            state.claude_disconnected = false;
+            match state.monitoring_provider {
+                MonitoringProvider::Claude => state.claude_disconnected = false,
+                MonitoringProvider::Codex => state.codex_disconnected = false,
+            }
         }
         state.monitoring_enabled = enabled;
         let mut changed = state.monitoring_configured != previous.monitoring_configured
             || state.monitoring_enabled != previous.monitoring_enabled
-            || state.claude_disconnected != previous.claude_disconnected;
+            || state.claude_disconnected != previous.claude_disconnected
+            || state.codex_disconnected != previous.codex_disconnected;
         if !enabled {
             self.monitoring_generation.fetch_add(1, Ordering::AcqRel);
             // Pause is a real tracking boundary. Settle the global active
@@ -1031,6 +1124,7 @@ impl StateManager {
     /// back to Pause, but does not claim Claude was disconnected because its
     /// hooks have not been removed. Clearing Disconnect also rolls back unless
     /// durable, and never starts monitoring without an explicit Resume/Start.
+    #[cfg(test)]
     pub fn set_claude_disconnected_and_save(
         &self,
         disconnected: bool,
@@ -1038,16 +1132,58 @@ impl StateManager {
         self.set_claude_disconnected_and_save_at(disconnected, now_ms())
     }
 
+    #[cfg(test)]
     fn set_claude_disconnected_and_save_at(
         &self,
+        disconnected: bool,
+        now: i64,
+    ) -> Result<SaveStatus, SaveError> {
+        self.set_provider_disconnected_and_save_at(MonitoringProvider::Claude, disconnected, now)
+    }
+
+    pub fn set_codex_disconnected_and_save(
+        &self,
+        disconnected: bool,
+    ) -> Result<SaveStatus, SaveError> {
+        self.set_provider_disconnected_and_save_at(
+            MonitoringProvider::Codex,
+            disconnected,
+            now_ms(),
+        )
+    }
+
+    /// Select Codex without interpreting any old Claude consent as permission
+    /// to start a different integration. Migration fails closed in memory even
+    /// if local persistence needs repair.
+    pub fn activate_codex_and_save(&self) -> Result<SaveStatus, SaveError> {
+        let mut state = self.state.lock().unwrap();
+        if state.monitoring_provider != MonitoringProvider::Codex {
+            self.monitoring_generation.fetch_add(1, Ordering::AcqRel);
+            begin_monitoring_inactive_period(&mut state, now_ms());
+            state.monitoring_provider = MonitoringProvider::Codex;
+            state.monitoring_configured = false;
+            state.monitoring_enabled = false;
+            self.reset_codex_signal();
+            self.dirty.store(true, Ordering::Release);
+        }
+        self.save_locked(&state)
+    }
+
+    fn set_provider_disconnected_and_save_at(
+        &self,
+        provider: MonitoringProvider,
         disconnected: bool,
         now: i64,
     ) -> Result<SaveStatus, SaveError> {
         let mut state = self.state.lock().unwrap();
         let previous = state.clone();
 
-        state.claude_disconnected = disconnected;
-        let mut changed = state.claude_disconnected != previous.claude_disconnected;
+        match provider {
+            MonitoringProvider::Claude => state.claude_disconnected = disconnected,
+            MonitoringProvider::Codex => state.codex_disconnected = disconnected,
+        }
+        let mut changed = state.claude_disconnected != previous.claude_disconnected
+            || state.codex_disconnected != previous.codex_disconnected;
         if disconnected {
             self.monitoring_generation.fetch_add(1, Ordering::AcqRel);
             state.monitoring_enabled = false;
@@ -1066,6 +1202,7 @@ impl StateManager {
                 // prior connection truth so a failed command cannot report a
                 // Disconnect that never happened.
                 state.claude_disconnected = previous.claude_disconnected;
+                state.codex_disconnected = previous.codex_disconnected;
             } else {
                 *state = previous;
             }
@@ -1089,6 +1226,7 @@ impl StateManager {
         };
         state.last_session_summary = None;
         state.history.clear();
+        state.recent_terminal_receipts.clear();
         self.dirty.store(true, Ordering::Release);
 
         let result = self.save_locked(&state);
@@ -1140,15 +1278,24 @@ fn event_was_seen(
     turn_id: Option<&str>,
     now: i64,
 ) -> bool {
+    if let (Some(source_id), Some(turn_id)) = (source_id, turn_id) {
+        if state.recent_terminal_receipts.iter().any(|receipt| {
+            receipt.source_id.as_deref() == Some(source_id)
+                && receipt.turn_id.as_deref() == Some(turn_id)
+        }) {
+            return true;
+        }
+    }
     let Some(session) = state.current_session.as_ref() else {
         return false;
     };
 
     if let Some(turn_id) = turn_id {
-        return session
-            .recent_event_receipts
-            .iter()
-            .any(|receipt| receipt.kind == kind && receipt.turn_id.as_deref() == Some(turn_id));
+        return session.recent_event_receipts.iter().any(|receipt| {
+            receipt.kind == kind
+                && receipt.source_id.as_deref() == source_id
+                && receipt.turn_id.as_deref() == Some(turn_id)
+        });
     }
 
     // Older Claude Code builds can omit prompt_id. A source-scoped one-second
@@ -1165,6 +1312,29 @@ fn event_was_seen(
                 .checked_sub(receipt.received_at)
                 .is_some_and(|elapsed| (0..=FALLBACK_DEDUPE_MS).contains(&elapsed))
     })
+}
+
+fn push_terminal_receipt(
+    state: &mut AppState,
+    kind: ActivityEventKind,
+    source_id: Option<&str>,
+    turn_id: Option<&str>,
+    now: i64,
+) {
+    if source_id.is_none() || turn_id.is_none() {
+        return;
+    }
+    state.recent_terminal_receipts.push(EventReceipt {
+        kind,
+        source_id: source_id.map(str::to_owned),
+        turn_id: turn_id.map(str::to_owned),
+        received_at: now,
+        extra: serde_json::Map::new(),
+    });
+    if state.recent_terminal_receipts.len() > MAX_EVENT_RECEIPTS {
+        let excess = state.recent_terminal_receipts.len() - MAX_EVENT_RECEIPTS;
+        state.recent_terminal_receipts.drain(..excess);
+    }
 }
 
 fn push_event_receipt(
@@ -1193,19 +1363,15 @@ fn matching_turn_index(
     turn_id: Option<&str>,
 ) -> Option<usize> {
     if let Some(turn_id) = turn_id {
+        return session.in_flight.iter().position(|turn| {
+            turn.source_id.as_deref() == source_id && turn.turn_id.as_deref() == Some(turn_id)
+        });
+    }
+    if let Some(source_id) = source_id {
         return session
             .in_flight
             .iter()
-            .position(|turn| turn.turn_id.as_deref() == Some(turn_id));
-    }
-    if let Some(source_id) = source_id {
-        if let Some(index) = session
-            .in_flight
-            .iter()
-            .position(|turn| turn.source_id.as_deref() == Some(source_id))
-        {
-            return Some(index);
-        }
+            .position(|turn| turn.source_id.as_deref() == Some(source_id));
     }
     (session.in_flight.len() == 1).then_some(0)
 }
@@ -1496,7 +1662,7 @@ fn is_supported_timestamp(value: i64) -> bool {
 fn normalize_loaded_state(state: &mut AppState) -> Result<bool, ()> {
     let mut changed = false;
 
-    if state.schema_version < CURRENT_SCHEMA_VERSION {
+    if state.schema_version < 2 {
         if state.current_session.as_ref().is_some_and(|session| {
             !is_supported_timestamp(session.start_time)
                 || session
@@ -1537,6 +1703,9 @@ fn normalize_loaded_state(state: &mut AppState) -> Result<bool, ()> {
                 state.history.drain(..excess);
             }
         }
+        changed = true;
+    }
+    if state.schema_version < CURRENT_SCHEMA_VERSION {
         state.schema_version = CURRENT_SCHEMA_VERSION;
         changed = true;
     }
@@ -1555,7 +1724,9 @@ fn normalize_loaded_state(state: &mut AppState) -> Result<bool, ()> {
 
     // Monitoring is opt-in. Contradictory or manually edited preferences are
     // normalized toward the safer non-recording state.
-    if state.monitoring_enabled && (!state.monitoring_configured || state.claude_disconnected) {
+    if state.monitoring_enabled
+        && (!state.monitoring_configured || state.selected_provider_disconnected())
+    {
         state.monitoring_enabled = false;
         changed = true;
     }
@@ -1567,6 +1738,20 @@ fn normalize_loaded_state(state: &mut AppState) -> Result<bool, ()> {
         return Err(());
     }
     if state.current_session.is_none() && state.monitoring_inactive_since.take().is_some() {
+        changed = true;
+    }
+
+    if state.recent_terminal_receipts.iter().any(|receipt| {
+        !is_supported_timestamp(receipt.received_at)
+            || receipt.source_id.is_none()
+            || receipt.turn_id.is_none()
+            || receipt.kind == ActivityEventKind::UserPromptSubmit
+    }) {
+        return Err(());
+    }
+    if state.recent_terminal_receipts.len() > MAX_EVENT_RECEIPTS {
+        let excess = state.recent_terminal_receipts.len() - MAX_EVENT_RECEIPTS;
+        state.recent_terminal_receipts.drain(..excess);
         changed = true;
     }
 
@@ -2116,6 +2301,402 @@ mod tests {
             corrupt_backups(&dir).is_empty(),
             "duplicate-key state must remain at its original path"
         );
+    }
+
+    #[test]
+    fn fresh_state_uses_codex_but_missing_provider_deserializes_as_claude() {
+        assert_eq!(
+            AppState::default().monitoring_provider,
+            MonitoringProvider::Codex
+        );
+        let legacy: AppState = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.monitoring_provider, MonitoringProvider::Claude);
+        assert!(!legacy.codex_disconnected);
+    }
+
+    #[test]
+    fn schema_two_upgrade_preserves_existing_active_timeline_and_claude_intent() {
+        let mut state: AppState = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "monitoring_configured": true,
+            "monitoring_enabled": true,
+            "current_session": {
+                "start_time": 1_750_000_000_000i64,
+                "active_ms": 120_000,
+                "continuous_active_ms": 60_000,
+                "interaction_count": 3,
+                "last_all_idle_at": 1_750_000_120_000i64
+            },
+            "today": { "active_ms": 180_000, "total_minutes": 3 }
+        }))
+        .unwrap();
+        assert!(normalize_loaded_state(&mut state).unwrap());
+        assert_eq!(state.schema_version, 3);
+        assert_eq!(state.monitoring_provider, MonitoringProvider::Claude);
+        assert!(state.monitoring_enabled);
+        assert_eq!(state.today.active_ms, 180_000);
+        let session = state.current_session.as_ref().unwrap();
+        assert_eq!(session.active_ms, 120_000);
+        assert_eq!(session.continuous_active_ms, 60_000);
+        assert_eq!(session.interaction_count, 3);
+        assert!(state.history.is_empty());
+    }
+
+    #[test]
+    fn codex_activation_settles_claude_and_requires_fresh_start_even_without_storage() {
+        for writable in [false, true] {
+            let dir = temp_dir();
+            let mgr = StateManager::with_data_dir(dir.clone());
+            if writable {
+                assert!(mgr.activate_persistence());
+            }
+            {
+                let mut state = mgr.state.lock().unwrap();
+                state.monitoring_provider = MonitoringProvider::Claude;
+                state.monitoring_configured = true;
+                state.monitoring_enabled = true;
+                state.claude_disconnected = true;
+                state.intensity = 73;
+            }
+            mgr.record_event_at(
+                ActivityEventKind::UserPromptSubmit,
+                Some("claude"),
+                Some("turn"),
+                now_ms() - 1_000,
+            );
+            let generation = mgr.monitoring_generation();
+            let result = mgr.activate_codex_and_save().unwrap();
+            assert_eq!(
+                result,
+                if writable {
+                    SaveStatus::Saved
+                } else {
+                    SaveStatus::Disabled
+                }
+            );
+            assert_ne!(generation, mgr.monitoring_generation());
+            let state = mgr.state.lock().unwrap();
+            assert_eq!(state.monitoring_provider, MonitoringProvider::Codex);
+            assert!(!state.monitoring_configured);
+            assert!(!state.monitoring_enabled);
+            assert!(state.claude_disconnected);
+            assert_eq!(state.intensity, 73);
+            let session = state.current_session.as_ref().unwrap();
+            assert!(session.in_flight.is_empty());
+            assert!(session.active_ms >= 1_000);
+            drop(state);
+            if writable {
+                let reloaded = StateManager::with_data_dir(dir);
+                assert!(reloaded.activate_persistence());
+                assert_eq!(
+                    reloaded.monitoring_preference(),
+                    mgr.monitoring_preference()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_start_and_disconnect_do_not_change_claude_connection_intent() {
+        let dir = temp_dir();
+        let mgr = StateManager::with_data_dir(dir.clone());
+        assert!(mgr.activate_persistence());
+        {
+            let mut state = mgr.state.lock().unwrap();
+            state.claude_disconnected = true;
+            state.codex_disconnected = true;
+        }
+        mgr.set_monitoring_enabled_and_save(true).unwrap();
+        assert!(!mgr.monitoring_preference().disconnected);
+        assert!(mgr.state.lock().unwrap().claude_disconnected);
+        assert!(mgr
+            .record_provider_event_when_enabled(
+                MonitoringProvider::Claude,
+                ActivityEventKind::UserPromptSubmit,
+                Some("source"),
+                Some("turn")
+            )
+            .is_none());
+        assert!(
+            mgr.record_provider_event_when_enabled(
+                MonitoringProvider::Codex,
+                ActivityEventKind::UserPromptSubmit,
+                Some("source"),
+                Some("turn")
+            )
+            .unwrap()
+            .accepted
+        );
+        mgr.set_codex_disconnected_and_save(true).unwrap();
+        assert!(mgr.monitoring_preference().disconnected);
+        assert!(!mgr.monitoring_preference().enabled);
+        assert!(mgr
+            .state
+            .lock()
+            .unwrap()
+            .current_session
+            .as_ref()
+            .unwrap()
+            .in_flight
+            .is_empty());
+        let reloaded = StateManager::with_data_dir(dir);
+        assert!(reloaded.activate_persistence());
+        assert!(reloaded.monitoring_preference().disconnected);
+        reloaded.set_codex_disconnected_and_save(false).unwrap();
+        assert!(!reloaded.monitoring_preference().disconnected);
+        assert!(!reloaded.monitoring_preference().enabled);
+        assert!(reloaded.state.lock().unwrap().claude_disconnected);
+    }
+
+    #[test]
+    fn codex_disconnect_without_storage_only_claims_pause_and_signal_is_not_persisted() {
+        let mgr = StateManager::with_data_dir(temp_dir());
+        mgr.state.lock().unwrap().monitoring_enabled = true;
+        mgr.observe_codex_signal();
+        assert!(mgr.codex_signal_at().is_some());
+        assert_eq!(
+            mgr.set_codex_disconnected_and_save(true).unwrap(),
+            SaveStatus::Disabled
+        );
+        assert!(!mgr.monitoring_preference().enabled);
+        assert!(!mgr.monitoring_preference().disconnected);
+        let encoded = serde_json::to_string(&*mgr.state.lock().unwrap()).unwrap();
+        assert!(!encoded.contains("codex_signal_at"));
+        mgr.reset_codex_signal();
+        assert_eq!(mgr.codex_signal_at(), None);
+    }
+
+    #[test]
+    fn terminal_events_before_submit_never_open_or_reopen_a_turn() {
+        for terminal in [ActivityEventKind::Stop, ActivityEventKind::Interrupt] {
+            for existing_session in [false, true] {
+                let mgr = StateManager::with_data_dir(temp_dir());
+                let start = 1_750_000_000_000;
+                if existing_session {
+                    mgr.record_event_at(
+                        ActivityEventKind::UserPromptSubmit,
+                        Some("other"),
+                        Some("other-turn"),
+                        start,
+                    );
+                }
+                let completion =
+                    mgr.record_event_at(terminal, Some("source"), Some("turn"), start + 1);
+                assert!(!completion.should_check_fatigue);
+                let delayed = mgr.record_event_at(
+                    ActivityEventKind::UserPromptSubmit,
+                    Some("source"),
+                    Some("turn"),
+                    start + 2,
+                );
+                assert!(!delayed.accepted);
+                let duplicate =
+                    mgr.record_event_at(terminal, Some("source"), Some("turn"), start + 3);
+                assert!(!duplicate.accepted);
+                let state = mgr.state.lock().unwrap();
+                if existing_session {
+                    let session = state.current_session.as_ref().unwrap();
+                    assert_eq!(session.interaction_count, 1);
+                    assert_eq!(session.in_flight.len(), 1);
+                    assert_eq!(session.in_flight[0].source_id.as_deref(), Some("other"));
+                } else {
+                    assert!(state.current_session.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interrupt_settles_time_without_reminder_and_late_stop_is_ignored() {
+        let mgr = StateManager::with_data_dir(temp_dir());
+        let start = 1_750_000_000_000;
+        mgr.record_event_at(
+            ActivityEventKind::UserPromptSubmit,
+            Some("source"),
+            Some("turn"),
+            start,
+        );
+        mgr.state
+            .lock()
+            .unwrap()
+            .current_session
+            .as_mut()
+            .unwrap()
+            .suppress_reminders_until_idle = false;
+        let interrupted = mgr.record_event_at(
+            ActivityEventKind::Interrupt,
+            Some("source"),
+            Some("turn"),
+            start + 60_000,
+        );
+        assert!(interrupted.accepted);
+        assert!(!interrupted.should_check_fatigue);
+        let late_stop = mgr.record_event_at(
+            ActivityEventKind::Stop,
+            Some("source"),
+            Some("turn"),
+            start + 120_000,
+        );
+        assert!(!late_stop.accepted);
+        assert!(!late_stop.should_check_fatigue);
+        let state = mgr.state.lock().unwrap();
+        let session = state.current_session.as_ref().unwrap();
+        assert!(session.in_flight.is_empty());
+        assert_eq!(session.active_ms, 60_000);
+    }
+
+    #[test]
+    fn session_end_settles_only_its_source_and_allows_a_new_turn_after_resume() {
+        let mgr = StateManager::with_data_dir(temp_dir());
+        let start = 1_750_000_000_000;
+        for (source, turn) in [("a", "a1"), ("a", "a2"), ("b", "b1")] {
+            mgr.record_event_at(
+                ActivityEventKind::UserPromptSubmit,
+                Some(source),
+                Some(turn),
+                start,
+            );
+        }
+        let end = mgr.record_event_at(
+            ActivityEventKind::SessionEnd,
+            Some("a"),
+            None,
+            start + 60_000,
+        );
+        assert!(!end.should_check_fatigue);
+        assert!(
+            !mgr.record_event_at(
+                ActivityEventKind::UserPromptSubmit,
+                Some("a"),
+                Some("a1"),
+                start + 60_001
+            )
+            .accepted
+        );
+        {
+            let state = mgr.state.lock().unwrap();
+            let session = state.current_session.as_ref().unwrap();
+            assert_eq!(session.in_flight.len(), 1);
+            assert_eq!(session.in_flight[0].source_id.as_deref(), Some("b"));
+        }
+        let end = mgr.record_event_at(
+            ActivityEventKind::SessionEnd,
+            Some("b"),
+            None,
+            start + 120_000,
+        );
+        assert!(!end.should_check_fatigue);
+        assert_eq!(
+            mgr.state
+                .lock()
+                .unwrap()
+                .current_session
+                .as_ref()
+                .unwrap()
+                .active_ms,
+            120_000
+        );
+        assert!(
+            mgr.record_event_at(
+                ActivityEventKind::UserPromptSubmit,
+                Some("a"),
+                Some("new-turn"),
+                start + 120_001
+            )
+            .accepted
+        );
+    }
+
+    #[test]
+    fn known_unmatched_source_cannot_close_the_only_other_turn() {
+        for terminal in [
+            ActivityEventKind::Stop,
+            ActivityEventKind::Interrupt,
+            ActivityEventKind::SessionEnd,
+        ] {
+            let mgr = StateManager::with_data_dir(temp_dir());
+            let start = 1_750_000_000_000;
+            mgr.record_event_at(
+                ActivityEventKind::UserPromptSubmit,
+                Some("a"),
+                Some("shared-turn"),
+                start,
+            );
+            let outcome = mgr.record_event_at(terminal, Some("b"), None, start + 1);
+            assert!(!outcome.should_check_fatigue);
+            let outcome = mgr.record_event_at(terminal, Some("b"), Some("shared-turn"), start + 2);
+            assert!(!outcome.should_check_fatigue);
+            assert_eq!(
+                mgr.state
+                    .lock()
+                    .unwrap()
+                    .current_session
+                    .as_ref()
+                    .unwrap()
+                    .in_flight
+                    .len(),
+                1
+            );
+            // Equal turn IDs in different sessions are not duplicate prompts.
+            assert!(
+                mgr.record_event_at(
+                    ActivityEventKind::UserPromptSubmit,
+                    Some("c"),
+                    Some("shared-turn"),
+                    start + 3
+                )
+                .accepted
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_receipts_are_bounded_and_survive_without_an_active_work_block() {
+        let dir = temp_dir();
+        let mgr = StateManager::with_data_dir(dir.clone());
+        assert!(mgr.activate_persistence());
+        let start = now_ms();
+        for index in 0..MAX_EVENT_RECEIPTS + 5 {
+            mgr.record_event_at(
+                ActivityEventKind::Interrupt,
+                Some("source"),
+                Some(&format!("turn-{index}")),
+                start,
+            );
+        }
+        assert_eq!(
+            mgr.state.lock().unwrap().recent_terminal_receipts.len(),
+            MAX_EVENT_RECEIPTS
+        );
+        mgr.save().unwrap();
+        let reloaded = StateManager::with_data_dir(dir);
+        assert!(reloaded.activate_persistence());
+        assert!(
+            !reloaded
+                .record_event_at(
+                    ActivityEventKind::UserPromptSubmit,
+                    Some("source"),
+                    Some("turn-5"),
+                    start + 1
+                )
+                .accepted
+        );
+        assert!(
+            reloaded
+                .record_event_at(
+                    ActivityEventKind::UserPromptSubmit,
+                    Some("source"),
+                    Some("new"),
+                    start + MAX_TURN_MS + 1
+                )
+                .accepted
+        );
+        assert!(reloaded
+            .state
+            .lock()
+            .unwrap()
+            .recent_terminal_receipts
+            .is_empty());
     }
 
     #[test]
@@ -3011,6 +3592,7 @@ mod tests {
         assert_eq!(
             mgr.monitoring_preference(),
             MonitoringPreference {
+                provider: MonitoringProvider::Codex,
                 configured: false,
                 enabled: false,
                 disconnected: false,
@@ -3024,6 +3606,7 @@ mod tests {
         assert_eq!(
             mgr.monitoring_preference(),
             MonitoringPreference {
+                provider: MonitoringProvider::Codex,
                 configured: true,
                 enabled: true,
                 disconnected: false,
@@ -3039,6 +3622,7 @@ mod tests {
         assert_eq!(
             reloaded.monitoring_preference(),
             MonitoringPreference {
+                provider: MonitoringProvider::Codex,
                 configured: true,
                 enabled: false,
                 disconnected: false,
@@ -3051,6 +3635,7 @@ mod tests {
         for (configured, disconnected) in [(false, false), (true, true)] {
             let dir = temp_dir();
             let state = AppState {
+                monitoring_provider: MonitoringProvider::Claude,
                 monitoring_configured: configured,
                 monitoring_enabled: true,
                 claude_disconnected: disconnected,
@@ -3154,6 +3739,7 @@ mod tests {
         let dir = temp_dir();
         let mgr = StateManager::with_data_dir(dir.clone());
         assert!(mgr.activate_persistence());
+        mgr.state.lock().unwrap().monitoring_provider = MonitoringProvider::Claude;
         assert_eq!(
             mgr.set_monitoring_enabled_and_save(true).unwrap(),
             SaveStatus::Saved
@@ -3171,6 +3757,7 @@ mod tests {
         assert_eq!(
             mgr.monitoring_preference(),
             MonitoringPreference {
+                provider: MonitoringProvider::Claude,
                 configured: true,
                 enabled: false,
                 disconnected: true,
@@ -3185,6 +3772,7 @@ mod tests {
         assert_eq!(
             reloaded.monitoring_preference(),
             MonitoringPreference {
+                provider: MonitoringProvider::Claude,
                 configured: true,
                 enabled: false,
                 disconnected: true,
@@ -3197,6 +3785,7 @@ mod tests {
         assert_eq!(
             reloaded.monitoring_preference(),
             MonitoringPreference {
+                provider: MonitoringProvider::Claude,
                 configured: true,
                 enabled: false,
                 disconnected: false,
@@ -3318,6 +3907,7 @@ mod tests {
         assert_eq!(
             mgr.monitoring_preference(),
             MonitoringPreference {
+                provider: MonitoringProvider::Codex,
                 configured: false,
                 enabled: false,
                 disconnected: false,
@@ -3401,6 +3991,7 @@ mod tests {
         let parked_reconnect = dir.join("state.json.parked-for-failed-reconnect-test");
         let mgr = StateManager::with_data_dir(dir.clone());
         assert!(mgr.activate_persistence());
+        mgr.state.lock().unwrap().monitoring_provider = MonitoringProvider::Claude;
         assert_eq!(
             mgr.set_monitoring_enabled_and_save_at(true, START).unwrap(),
             SaveStatus::Saved
@@ -3717,6 +4308,7 @@ mod tests {
             dirty: AtomicBool::new(false),
             save_failure_reported: AtomicBool::new(false),
             monitoring_generation: AtomicU64::new(0),
+            codex_signal_at: AtomicI64::new(0),
         };
 
         mgr.record_interaction();

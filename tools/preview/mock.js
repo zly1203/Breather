@@ -1,7 +1,8 @@
 // Loaded only by tools/preview.cjs. The shipped app never loads this file.
 (() => {
   const scenario = new URLSearchParams(location.search).get("scenario") || "start";
-  const firstRun = scenario === "start";
+  const firstRun = scenario === "start" || scenario === "review-required";
+  const awaitingSignal = scenario === "review-required" || scenario === "waiting";
   const quiet = firstRun || scenario === "paused" || scenario === "error";
   let level = 50;
   let launchAtLogin = false;
@@ -15,20 +16,33 @@
     configured: !firstRun,
     enabled: !quiet,
     tracking: scenario === "active" || scenario === "tired",
-    setup: scenario === "error" ? "error" : "ready",
+    setup: scenario === "error" ? "error" : awaitingSignal ? "review_required" : "ready",
+    provider: "codex",
     app_version: "0.2.0",
-    last_signal_at: firstRun ? null : Date.now(),
+    last_signal_at: firstRun || awaitingSignal ? null : Date.now(),
     history: "ready",
   };
   // Reset only this preview origin's onboarding hint, so selecting First Start
   // reliably returns to first use even after testing a completed start.
-  try { localStorage.removeItem("breather-onboarding-v1"); } catch {}
+  try { localStorage.removeItem("breather-codex-onboarding-v1"); } catch {}
   const listeners = new Map();
   const notify = () => queueMicrotask(() => {
     for (const callback of listeners.get("monitoring-status-updated") || []) callback({});
     for (const callback of listeners.get("session-updated") || []) callback({});
   });
   const tell = (text) => parent.postMessage({ type: "breather-preview", text }, location.origin);
+  // This preview-only button simulates the authenticated signal that the
+  // desktop app waits for. It does not open or send anything to Codex.
+  window.addEventListener("message", (event) => {
+    if (event.origin !== location.origin || event.source !== parent ||
+        event.data?.type !== "breather-preview-signal" || status.setup !== "review_required") return;
+    status.setup = "ready";
+    status.last_signal_at = Date.now();
+    tell(status.configured
+      ? "已模拟收到 Codex 信号，已按上次选择恢复监测。不需要重新设置，也没有发送真实消息。"
+      : "已模拟收到 Codex 信号。现在连接已确认，但还没开始监测；点 Start monitoring 才开始。没有发送真实消息。");
+    notify();
+  });
   window.__TAURI__ = {
     core: {
       invoke: async (command, args = {}) => {
@@ -43,6 +57,7 @@
             tell("灵敏度已在预览中保存；没有修改真实设置。");
             return;
           case "enable_monitoring":
+            if (status.setup !== "ready") throw new Error("Codex setup incomplete");
             status.configured = true;
             status.enabled = true;
             status.history = "ready";
@@ -70,16 +85,17 @@
             tell("通知操作已模拟；浏览器预览不会发送 macOS 通知，原生通知仍需实机验证。");
             return;
           case "retry_monitoring_setup":
-          case "reconnect_claude":
-            status.setup = "ready";
-            tell("已模拟恢复连接；没有访问 Claude 配置。");
+          case "reconnect_codex":
+            status.setup = "review_required";
+            status.last_signal_at = null;
+            tell("已模拟安装 Codex 连接。下一步需在 Codex 的 Settings → Hooks 确认 Breather，再发送一条消息；这只是预览，没有改动真实配置。");
             notify();
             return;
-          case "disconnect_claude":
+          case "disconnect_codex":
             status.setup = "disconnected";
             status.enabled = false;
             status.tracking = false;
-            tell("已模拟断开；真实 Claude/Codex 和历史均未改变。");
+            tell("已模拟断开；真实 Codex 和历史均未改变。");
             notify();
             return;
           case "clear_activity":
@@ -93,6 +109,7 @@
               contains_prompt_content: false,
               contains_file_or_project_paths: false,
               contains_claude_session_identifiers: false,
+              contains_codex_session_identifiers: false,
               contains_raw_application_logs: false,
               uploaded_automatically: false,
             } };

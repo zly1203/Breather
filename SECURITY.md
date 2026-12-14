@@ -13,7 +13,7 @@ Please use GitHub's private vulnerability-reporting form:
 https://github.com/zly1203/Breather/security/advisories/new
 
 Do not open a public issue for a vulnerability that may expose user data,
-credentials, Claude configuration, or a way to forge local activity. Include
+credentials, provider configuration, or a way to forge local activity. Include
 the Breather version, macOS version and architecture, reproduction steps, and
 impact. Do not include real prompts, source code, transcripts, credentials, or
 other people's data.
@@ -32,7 +32,9 @@ details are made public.
   never sent to the HTTP listener.
 - Hook payloads follow a strict allowlist and exclude work content and paths.
 - State and settings writes are atomic and reject unsafe file types and links.
-- Claude setup changes preserve unrelated hooks and fail conservatively.
+- Codex setup changes preserve unrelated hooks and fail conservatively. Hook
+  trust is user-owned; Breather must not grant or bypass it. The current desktop
+  build does not invoke Claude setup code or access its configuration.
 - Release builds use a hardened runtime, Developer ID signature, secure
   timestamp, Apple notarization, and stapling.
 - Release artifacts include SHA-256 checksums and build-provenance attestation.
@@ -45,5 +47,5 @@ details are made public.
 
 Breather is not intended to defend against an attacker who already controls
 your macOS account or can replace the application, Hook script, or local files.
-GitHub, Apple, Claude Code, and the user's browser are separate systems with
+GitHub, Apple, Codex, Claude Code, and the user's browser are separate systems with
 their own security and privacy policies.

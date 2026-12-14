@@ -1,5 +1,9 @@
+mod codex_install;
 mod controls;
 mod diagnostics;
+// Retain the legacy Claude adapter and its migration tests. The Codex-first
+// desktop entrypoints do not call it; shared authenticated-file I/O still does.
+#[allow(dead_code)]
 mod hook_install;
 mod messages;
 mod rules;
@@ -30,8 +34,9 @@ static LAST_TOGGLE_MS: AtomicI64 = AtomicI64::new(0);
 enum HookSetupStatus {
     #[default]
     Checking,
+    ReviewRequired,
     Ready,
-    ClaudeNotFound,
+    CodexNotFound,
     Disconnected,
     DisconnectError,
     Error,
@@ -72,6 +77,7 @@ impl MonitoringStatus {
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 struct MonitoringStatusResponse {
+    provider: state::MonitoringProvider,
     setup: HookSetupStatus,
     tracking: bool,
     enabled: bool,
@@ -81,12 +87,22 @@ struct MonitoringStatusResponse {
     history: HistoryHealth,
 }
 
-fn hook_setup_status(outcome: &hook_install::InstallOutcome) -> HookSetupStatus {
+fn hook_setup_status(outcome: &codex_install::InstallOutcome) -> HookSetupStatus {
     match outcome {
-        hook_install::InstallOutcome::Installed
-        | hook_install::InstallOutcome::AlreadyInstalled => HookSetupStatus::Ready,
-        hook_install::InstallOutcome::ClaudeNotFound => HookSetupStatus::ClaudeNotFound,
-        hook_install::InstallOutcome::Error(_) => HookSetupStatus::Error,
+        codex_install::InstallOutcome::Installed
+        | codex_install::InstallOutcome::AlreadyInstalled => HookSetupStatus::ReviewRequired,
+        codex_install::InstallOutcome::CodexNotFound => HookSetupStatus::CodexNotFound,
+        codex_install::InstallOutcome::Error(_) => HookSetupStatus::Error,
+    }
+}
+
+/// A written configuration is not proof that Codex has trusted or run a hook.
+/// Only a verified signal seen by this process can complete setup.
+fn observed_setup_status(setup: HookSetupStatus, signal_at: Option<i64>) -> HookSetupStatus {
+    if setup == HookSetupStatus::ReviewRequired && signal_at.is_some() {
+        HookSetupStatus::Ready
+    } else {
+        setup
     }
 }
 
@@ -104,30 +120,30 @@ fn should_send_session_summary(preference: MonitoringPreference, summary: &Sessi
         && summary.interaction_count >= 5
 }
 
-fn should_reconcile_claude_hooks(is_primary_instance: bool) -> bool {
+fn should_reconcile_codex_hooks(is_primary_instance: bool) -> bool {
     is_primary_instance
 }
 
 fn ensure_monitoring_can_start(setup: HookSetupStatus) -> Result<(), &'static str> {
     if setup != HookSetupStatus::Ready {
-        return Err("Monitoring can only start after Claude Code setup is ready.");
+        return Err("Monitoring can only start after Codex setup is ready.");
     }
     Ok(())
 }
 
-fn ensure_claude_can_reconnect(
+fn ensure_codex_can_reconnect(
     disconnected: bool,
     setup: HookSetupStatus,
 ) -> Result<(), &'static str> {
     if !disconnected {
-        return Err("Claude is not currently disconnected.");
+        return Err("Codex is not currently disconnected.");
     }
     match setup {
         HookSetupStatus::Disconnected => Ok(()),
         HookSetupStatus::DisconnectError => {
-            Err("Finish the pending Claude disconnect before reconnecting.")
+            Err("Finish the pending Codex disconnect before reconnecting.")
         }
-        _ => Err("Claude can only be reconnected after a completed disconnect."),
+        _ => Err("Codex can only be reconnected after a completed disconnect."),
     }
 }
 
@@ -171,14 +187,14 @@ fn monitoring_save_result(
     }
 }
 
-fn retry_setup_result(outcome: &hook_install::InstallOutcome) -> Result<(), String> {
+fn retry_setup_result(outcome: &codex_install::InstallOutcome) -> Result<(), String> {
     match outcome {
-        hook_install::InstallOutcome::Installed
-        | hook_install::InstallOutcome::AlreadyInstalled => Ok(()),
-        hook_install::InstallOutcome::ClaudeNotFound => {
-            Err("Claude Code was not found. Install it, then try again.".into())
+        codex_install::InstallOutcome::Installed
+        | codex_install::InstallOutcome::AlreadyInstalled => Ok(()),
+        codex_install::InstallOutcome::CodexNotFound => {
+            Err("Codex was not found. Install it, then try again.".into())
         }
-        hook_install::InstallOutcome::Error(error) => {
+        codex_install::InstallOutcome::Error(error) => {
             Err(format!("Monitoring setup failed: {error}"))
         }
     }
@@ -223,16 +239,18 @@ fn get_monitoring_status(
     state_mgr: tauri::State<'_, Arc<StateManager>>,
     monitoring_status: tauri::State<'_, Arc<MonitoringStatus>>,
 ) -> MonitoringStatusResponse {
-    let setup = monitoring_status.hook_setup();
+    let signal_at = state_mgr.codex_signal_at();
+    let setup = observed_setup_status(monitoring_status.hook_setup(), signal_at);
     let tracking = is_tracking(&state_mgr.state.lock().unwrap());
     let preference = state_mgr.monitoring_preference();
     MonitoringStatusResponse {
+        provider: preference.provider,
         setup,
         tracking,
         enabled: preference.enabled && !preference.disconnected,
         configured: preference.configured,
         app_version: env!("CARGO_PKG_VERSION"),
-        last_signal_at: state_mgr.last_signal_at(),
+        last_signal_at: signal_at,
         history: history_health(state_mgr.persistence_health()),
     }
 }
@@ -246,7 +264,11 @@ async fn enable_monitoring(
     diagnostics: tauri::State<'_, Arc<Diagnostics>>,
 ) -> Result<(), String> {
     let _lifecycle = monitoring_status.lifecycle.lock().await;
-    ensure_monitoring_can_start(monitoring_status.hook_setup()).map_err(str::to_owned)?;
+    ensure_monitoring_can_start(observed_setup_status(
+        monitoring_status.hook_setup(),
+        state_mgr.codex_signal_at(),
+    ))
+    .map_err(str::to_owned)?;
     monitoring_save_result(
         state_mgr.set_monitoring_enabled_and_save(true),
         &app_handle,
@@ -304,21 +326,24 @@ async fn retry_monitoring_setup(
     monitoring_status
         .begin_hook_setup()
         .map_err(str::to_owned)?;
+    state_mgr.reset_codex_signal();
     app_handle.emit("monitoring-status-updated", ()).ok();
 
     if state_mgr.monitoring_preference().disconnected {
-        let outcome = tokio::task::spawn_blocking(hook_install::disconnect_claude)
+        let outcome = tokio::task::spawn_blocking(codex_install::disconnect_codex)
             .await
-            .unwrap_or(hook_install::DisconnectOutcome::Error("join failed".into()));
+            .unwrap_or(codex_install::DisconnectOutcome::Error(
+                "join failed".into(),
+            ));
         let result = match outcome {
-            hook_install::DisconnectOutcome::Disconnected
-            | hook_install::DisconnectOutcome::AlreadyDisconnected
-            | hook_install::DisconnectOutcome::ClaudeNotFound => {
-                diagnostics.record(DiagnosticEvent::ClaudeDisconnected);
+            codex_install::DisconnectOutcome::Disconnected
+            | codex_install::DisconnectOutcome::AlreadyDisconnected
+            | codex_install::DisconnectOutcome::CodexNotFound => {
+                diagnostics.record(DiagnosticEvent::CodexDisconnected);
                 monitoring_status.set_hook_setup(HookSetupStatus::Disconnected);
                 Ok(())
             }
-            hook_install::DisconnectOutcome::Error(_) => {
+            codex_install::DisconnectOutcome::Error(_) => {
                 diagnostics.record(DiagnosticEvent::HookSetupFailed);
                 monitoring_status.set_hook_setup(HookSetupStatus::DisconnectError);
                 Err(DISCONNECT_FAILED.to_owned())
@@ -328,15 +353,15 @@ async fn retry_monitoring_setup(
         return result;
     }
 
-    let outcome = tokio::task::spawn_blocking(hook_install::ensure_hook_installed)
+    let outcome = tokio::task::spawn_blocking(codex_install::ensure_hook_installed)
         .await
-        .unwrap_or(hook_install::InstallOutcome::Error("join failed".into()));
+        .unwrap_or(codex_install::InstallOutcome::Error("join failed".into()));
     diagnostics.record(diagnostic_hook_setup_event(&outcome));
     let mut setup = hook_setup_status(&outcome);
     let mut result = retry_setup_result(&outcome);
     if result.is_ok() {
         if let Err(error) = monitoring_save_result(
-            state_mgr.set_claude_disconnected_and_save(false),
+            state_mgr.set_codex_disconnected_and_save(false),
             &app_handle,
             PREVIOUS_MONITORING_SETTING_ACTIVE,
         ) {
@@ -351,11 +376,11 @@ async fn retry_monitoring_setup(
 }
 
 const DISCONNECT_FAILED: &str =
-    "Claude could not be disconnected safely. Your settings were not guessed or overwritten.";
-const RECONNECT_FAILED: &str = "Claude could not be reconnected safely. Monitoring remains paused.";
+    "Codex could not be disconnected safely. Your settings were not guessed or overwritten.";
+const RECONNECT_FAILED: &str = "Codex could not be reconnected safely. Monitoring remains paused.";
 
 #[tauri::command]
-async fn reconnect_claude(
+async fn reconnect_codex(
     app_handle: tauri::AppHandle,
     state_mgr: tauri::State<'_, Arc<StateManager>>,
     monitoring_status: tauri::State<'_, Arc<MonitoringStatus>>,
@@ -363,16 +388,17 @@ async fn reconnect_claude(
 ) -> Result<(), String> {
     let _lifecycle = monitoring_status.lifecycle.lock().await;
     let preference = state_mgr.monitoring_preference();
-    ensure_claude_can_reconnect(preference.disconnected, monitoring_status.hook_setup())
+    ensure_codex_can_reconnect(preference.disconnected, monitoring_status.hook_setup())
         .map_err(str::to_owned)?;
     monitoring_status
         .begin_hook_setup()
         .map_err(str::to_owned)?;
+    state_mgr.reset_codex_signal();
     app_handle.emit("monitoring-status-updated", ()).ok();
 
-    let outcome = tokio::task::spawn_blocking(hook_install::ensure_hook_installed)
+    let outcome = tokio::task::spawn_blocking(codex_install::ensure_hook_installed)
         .await
-        .unwrap_or(hook_install::InstallOutcome::Error("join failed".into()));
+        .unwrap_or(codex_install::InstallOutcome::Error("join failed".into()));
     diagnostics.record(diagnostic_hook_setup_event(&outcome));
 
     if retry_setup_result(&outcome).is_err() {
@@ -383,15 +409,15 @@ async fn reconnect_claude(
         monitoring_status.set_hook_setup(HookSetupStatus::Disconnected);
         app_handle.emit("monitoring-status-updated", ()).ok();
         return match outcome {
-            hook_install::InstallOutcome::ClaudeNotFound => {
-                Err("Claude Code was not found. Install it, then reconnect.".into())
+            codex_install::InstallOutcome::CodexNotFound => {
+                Err("Codex was not found. Install it, then reconnect.".into())
             }
             _ => Err(RECONNECT_FAILED.to_owned()),
         };
     }
 
     if monitoring_save_result(
-        state_mgr.set_claude_disconnected_and_save(false),
+        state_mgr.set_codex_disconnected_and_save(false),
         &app_handle,
         PREVIOUS_MONITORING_SETTING_ACTIVE,
     )
@@ -402,16 +428,18 @@ async fn reconnect_claude(
         // crash can always reconcile from `disconnected = true`. If that
         // update cannot be saved, remove the just-installed hook again before
         // returning whenever it is safe to do so.
-        let rollback = tokio::task::spawn_blocking(hook_install::disconnect_claude)
+        let rollback = tokio::task::spawn_blocking(codex_install::disconnect_codex)
             .await
-            .unwrap_or(hook_install::DisconnectOutcome::Error("join failed".into()));
+            .unwrap_or(codex_install::DisconnectOutcome::Error(
+                "join failed".into(),
+            ));
         match rollback {
-            hook_install::DisconnectOutcome::Disconnected
-            | hook_install::DisconnectOutcome::AlreadyDisconnected
-            | hook_install::DisconnectOutcome::ClaudeNotFound => {
+            codex_install::DisconnectOutcome::Disconnected
+            | codex_install::DisconnectOutcome::AlreadyDisconnected
+            | codex_install::DisconnectOutcome::CodexNotFound => {
                 monitoring_status.set_hook_setup(HookSetupStatus::Disconnected);
             }
-            hook_install::DisconnectOutcome::Error(_) => {
+            codex_install::DisconnectOutcome::Error(_) => {
                 diagnostics.record(DiagnosticEvent::HookSetupFailed);
                 monitoring_status.set_hook_setup(HookSetupStatus::DisconnectError);
             }
@@ -422,13 +450,13 @@ async fn reconnect_claude(
 
     // Clearing the disconnect preference deliberately does not enable
     // monitoring. The next explicit user action is Resume monitoring.
-    monitoring_status.set_hook_setup(HookSetupStatus::Ready);
+    monitoring_status.set_hook_setup(HookSetupStatus::ReviewRequired);
     app_handle.emit("monitoring-status-updated", ()).ok();
     Ok(())
 }
 
 #[tauri::command]
-async fn disconnect_claude(
+async fn disconnect_codex(
     app_handle: tauri::AppHandle,
     state_mgr: tauri::State<'_, Arc<StateManager>>,
     monitoring_status: tauri::State<'_, Arc<MonitoringStatus>>,
@@ -443,8 +471,9 @@ async fn disconnect_claude(
     app_handle.emit("monitoring-status-updated", ()).ok();
 
     monitoring_enabled.store(false, Ordering::Release);
+    state_mgr.reset_codex_signal();
     if let Err(error) = monitoring_save_result(
-        state_mgr.set_claude_disconnected_and_save(true),
+        state_mgr.set_codex_disconnected_and_save(true),
         &app_handle,
         MONITORING_PAUSED_FOR_RUN,
     ) {
@@ -455,39 +484,41 @@ async fn disconnect_claude(
         return Err(error);
     }
 
-    let outcome = tokio::task::spawn_blocking(hook_install::disconnect_claude)
+    let outcome = tokio::task::spawn_blocking(codex_install::disconnect_codex)
         .await
-        .unwrap_or(hook_install::DisconnectOutcome::Error("join failed".into()));
+        .unwrap_or(codex_install::DisconnectOutcome::Error(
+            "join failed".into(),
+        ));
     match outcome {
-        hook_install::DisconnectOutcome::Disconnected
-        | hook_install::DisconnectOutcome::AlreadyDisconnected
-        | hook_install::DisconnectOutcome::ClaudeNotFound => {
-            diagnostics.record(DiagnosticEvent::ClaudeDisconnected);
+        codex_install::DisconnectOutcome::Disconnected
+        | codex_install::DisconnectOutcome::AlreadyDisconnected
+        | codex_install::DisconnectOutcome::CodexNotFound => {
+            diagnostics.record(DiagnosticEvent::CodexDisconnected);
             monitoring_status.set_hook_setup(HookSetupStatus::Disconnected);
             app_handle.emit("monitoring-status-updated", ()).ok();
             app_handle.emit("session-updated", ()).ok();
             Ok(())
         }
-        hook_install::DisconnectOutcome::Error(_) => {
+        codex_install::DisconnectOutcome::Error(_) => {
             diagnostics.record(DiagnosticEvent::HookSetupFailed);
             monitoring_status.set_hook_setup(HookSetupStatus::DisconnectError);
             app_handle.emit("monitoring-status-updated", ()).ok();
             server::send_notification(
                 &app_handle,
-                "Claude disconnect needs attention",
-                "Monitoring is paused, but Breather left Claude settings unchanged because it could not remove the hooks safely.",
+                "Codex disconnect needs attention",
+                "Monitoring is paused, but Breather left Codex settings unchanged because it could not remove the hooks safely.",
             );
             Err(DISCONNECT_FAILED.to_owned())
         }
     }
 }
 
-fn diagnostic_hook_setup_event(outcome: &hook_install::InstallOutcome) -> DiagnosticEvent {
+fn diagnostic_hook_setup_event(outcome: &codex_install::InstallOutcome) -> DiagnosticEvent {
     match outcome {
-        hook_install::InstallOutcome::Installed
-        | hook_install::InstallOutcome::AlreadyInstalled => DiagnosticEvent::HookSetupReady,
-        hook_install::InstallOutcome::ClaudeNotFound => DiagnosticEvent::HookSetupClaudeUnavailable,
-        hook_install::InstallOutcome::Error(_) => DiagnosticEvent::HookSetupFailed,
+        codex_install::InstallOutcome::Installed
+        | codex_install::InstallOutcome::AlreadyInstalled => DiagnosticEvent::HookReviewRequired,
+        codex_install::InstallOutcome::CodexNotFound => DiagnosticEvent::HookSetupCodexUnavailable,
+        codex_install::InstallOutcome::Error(_) => DiagnosticEvent::HookSetupFailed,
     }
 }
 
@@ -516,6 +547,12 @@ pub fn run() {
     let state_mgr = Arc::new(StateManager::new());
     let monitoring_status = Arc::new(MonitoringStatus::default());
     let state_persistence_failed = server_listener.is_ok() && !state_mgr.activate_persistence();
+    // This development build is Codex-first. Switching an older Claude
+    // history to Codex requires a new explicit Start; no Claude files or
+    // processes are inspected or modified, including at startup.
+    if is_primary_instance {
+        let _ = state_mgr.activate_codex_and_save();
+    }
     let monitoring_preference = state_mgr.monitoring_preference();
     let monitoring_enabled = Arc::new(AtomicBool::new(
         monitoring_preference.enabled && !monitoring_preference.disconnected,
@@ -555,8 +592,8 @@ pub fn run() {
             disable_monitoring,
             show_onboarding_window,
             retry_monitoring_setup,
-            reconnect_claude,
-            disconnect_claude,
+            reconnect_codex,
+            disconnect_codex,
             controls::get_launch_at_login,
             controls::set_launch_at_login,
             controls::test_notification,
@@ -600,10 +637,10 @@ pub fn run() {
                 server::init_macos_notifications(&app.config().identifier);
             }
 
-            // A listener loser must not touch Claude settings at all. Start
+            // A listener loser must not touch Codex settings at all. Start
             // only the failure path, which reports the occupied port and exits;
             // both install and durable-disconnect reconciliation are skipped.
-            if !should_reconcile_claude_hooks(is_primary_instance) {
+            if !should_reconcile_codex_hooks(is_primary_instance) {
                 let mgr = state_mgr.clone();
                 let monitoring_enabled_for_server = monitoring_enabled.clone();
                 let handle = app.handle().clone();
@@ -635,34 +672,34 @@ pub fn run() {
             // A deliberate Disconnect survives restart. Pause does not remove
             // the hooks, but Disconnect must never be silently undone here.
             // Reconcile an interrupted disconnect before claiming success so
-            // a crash between saving intent and editing Claude settings cannot
+            // a crash between saving intent and editing Codex settings cannot
             // leave a hidden active hook behind.
             if monitoring_preference.disconnected {
                 let handle_for_disconnect = app.handle().clone();
                 let monitoring_status_for_disconnect = monitoring_status.clone();
                 let diagnostics_for_disconnect = diagnostics.clone();
                 tauri::async_runtime::spawn(async move {
-                    let outcome = tokio::task::spawn_blocking(hook_install::disconnect_claude)
+                    let outcome = tokio::task::spawn_blocking(codex_install::disconnect_codex)
                         .await
-                        .unwrap_or(hook_install::DisconnectOutcome::Error(
+                        .unwrap_or(codex_install::DisconnectOutcome::Error(
                             "join failed".into(),
                         ));
                     match outcome {
-                        hook_install::DisconnectOutcome::Disconnected
-                        | hook_install::DisconnectOutcome::AlreadyDisconnected
-                        | hook_install::DisconnectOutcome::ClaudeNotFound => {
+                        codex_install::DisconnectOutcome::Disconnected
+                        | codex_install::DisconnectOutcome::AlreadyDisconnected
+                        | codex_install::DisconnectOutcome::CodexNotFound => {
                             monitoring_status_for_disconnect
                                 .set_hook_setup(HookSetupStatus::Disconnected);
-                            log::info!("Claude hooks remain disconnected by user preference");
+                            log::info!("Codex hooks remain disconnected by user preference");
                         }
-                        hook_install::DisconnectOutcome::Error(_) => {
+                        codex_install::DisconnectOutcome::Error(_) => {
                             monitoring_status_for_disconnect
                                 .set_hook_setup(HookSetupStatus::DisconnectError);
                             diagnostics_for_disconnect.record(DiagnosticEvent::HookSetupFailed);
                             server::send_notification(
                                 &handle_for_disconnect,
-                                "Claude disconnect needs attention",
-                                "Monitoring remains paused, but Breather could not verify that its Claude hooks were removed safely.",
+                                "Codex disconnect needs attention",
+                                "Monitoring remains paused, but Breather could not verify that its Codex hooks were removed safely.",
                             );
                             show_main_window(&handle_for_disconnect);
                         }
@@ -672,41 +709,41 @@ pub fn run() {
                         .ok();
                 });
             } else {
-                // Connect to Claude Code: install hook.sh and register it in
+                // Connect to Codex: install hook.sh and register it in
                 // settings.json (idempotent, safe to run every launch).
                 let handle_for_hook = app.handle().clone();
                 let monitoring_status_for_hook = monitoring_status.clone();
                 let diagnostics_for_hook = diagnostics.clone();
                 tauri::async_runtime::spawn(async move {
                     // Run on a blocking thread so file I/O doesn't stall the runtime.
-                    let outcome = tokio::task::spawn_blocking(hook_install::ensure_hook_installed)
+                    let outcome = tokio::task::spawn_blocking(codex_install::ensure_hook_installed)
                         .await
-                        .unwrap_or(hook_install::InstallOutcome::Error("join failed".into()));
+                        .unwrap_or(codex_install::InstallOutcome::Error("join failed".into()));
                     diagnostics_for_hook.record(diagnostic_hook_setup_event(&outcome));
                     monitoring_status_for_hook.set_hook_setup(hook_setup_status(&outcome));
                     handle_for_hook.emit("monitoring-status-updated", ()).ok();
                     match outcome {
-                        hook_install::InstallOutcome::Installed => {
+                        codex_install::InstallOutcome::Installed => {
                             server::send_notification(
                                 &handle_for_hook,
-                                "Breather setup is ready",
-                                "Choose your reminder level, then click Start monitoring.",
+                                "Finish Codex setup",
+                                "In Codex, open Settings > Hooks, review Breather, then send a message. Return here to start monitoring.",
                             );
                             show_main_window(&handle_for_hook);
                         }
-                        hook_install::InstallOutcome::ClaudeNotFound => {
-                            log::info!("Claude Code not detected; hook not installed");
+                        codex_install::InstallOutcome::CodexNotFound => {
+                            log::info!("Codex not detected; hook not installed");
                             show_main_window(&handle_for_hook);
                         }
-                        hook_install::InstallOutcome::AlreadyInstalled => {
+                        codex_install::InstallOutcome::AlreadyInstalled => {
                             log::info!("hook already registered");
                         }
-                        hook_install::InstallOutcome::Error(_) => {
+                        codex_install::InstallOutcome::Error(_) => {
                             log::warn!("hook install failed");
                             server::send_notification(
                                 &handle_for_hook,
                                 "Breather setup needs attention",
-                                "Your Claude Code settings were left unchanged because they could not be updated safely.",
+                                "Your Codex settings were left unchanged because they could not be updated safely.",
                             );
                             show_main_window(&handle_for_hook);
                         }
@@ -889,27 +926,27 @@ mod tests {
     #[test]
     fn hook_setup_status_covers_every_install_outcome() {
         assert_eq!(
-            hook_setup_status(&hook_install::InstallOutcome::Installed),
-            HookSetupStatus::Ready
+            hook_setup_status(&codex_install::InstallOutcome::Installed),
+            HookSetupStatus::ReviewRequired
         );
         assert_eq!(
-            hook_setup_status(&hook_install::InstallOutcome::AlreadyInstalled),
-            HookSetupStatus::Ready
+            hook_setup_status(&codex_install::InstallOutcome::AlreadyInstalled),
+            HookSetupStatus::ReviewRequired
         );
         assert_eq!(
-            hook_setup_status(&hook_install::InstallOutcome::ClaudeNotFound),
-            HookSetupStatus::ClaudeNotFound
+            hook_setup_status(&codex_install::InstallOutcome::CodexNotFound),
+            HookSetupStatus::CodexNotFound
         );
         assert_eq!(
-            hook_setup_status(&hook_install::InstallOutcome::Error("test".into())),
+            hook_setup_status(&codex_install::InstallOutcome::Error("test".into())),
             HookSetupStatus::Error
         );
     }
 
     #[test]
-    fn listener_loser_skips_every_claude_settings_reconciliation() {
-        assert!(should_reconcile_claude_hooks(true));
-        assert!(!should_reconcile_claude_hooks(false));
+    fn listener_loser_skips_every_codex_settings_reconciliation() {
+        assert!(should_reconcile_codex_hooks(true));
+        assert!(!should_reconcile_codex_hooks(false));
     }
 
     #[test]
@@ -938,6 +975,7 @@ mod tests {
         };
         assert!(should_send_session_summary(
             state::MonitoringPreference {
+                provider: state::MonitoringProvider::Codex,
                 configured: true,
                 enabled: true,
                 disconnected: false,
@@ -946,6 +984,7 @@ mod tests {
         ));
         assert!(!should_send_session_summary(
             state::MonitoringPreference {
+                provider: state::MonitoringProvider::Codex,
                 configured: true,
                 enabled: false,
                 disconnected: false,
@@ -954,6 +993,7 @@ mod tests {
         ));
         assert!(!should_send_session_summary(
             state::MonitoringPreference {
+                provider: state::MonitoringProvider::Codex,
                 configured: true,
                 enabled: false,
                 disconnected: true,
@@ -965,6 +1005,7 @@ mod tests {
     #[test]
     fn monitoring_status_json_contract_is_stable() {
         let value = serde_json::to_value(MonitoringStatusResponse {
+            provider: state::MonitoringProvider::Codex,
             setup: HookSetupStatus::Ready,
             tracking: true,
             enabled: true,
@@ -978,6 +1019,7 @@ mod tests {
         assert_eq!(
             value,
             serde_json::json!({
+                "provider": "codex",
                 "setup": "ready",
                 "tracking": true,
                 "enabled": true,
@@ -993,7 +1035,8 @@ mod tests {
     fn monitoring_can_only_be_enabled_when_setup_is_ready() {
         for setup in [
             HookSetupStatus::Checking,
-            HookSetupStatus::ClaudeNotFound,
+            HookSetupStatus::ReviewRequired,
+            HookSetupStatus::CodexNotFound,
             HookSetupStatus::Disconnected,
             HookSetupStatus::DisconnectError,
             HookSetupStatus::Error,
@@ -1006,17 +1049,18 @@ mod tests {
 
     #[test]
     fn reconnect_requires_durable_and_fully_completed_disconnect() {
-        assert!(ensure_claude_can_reconnect(true, HookSetupStatus::Disconnected).is_ok());
+        assert!(ensure_codex_can_reconnect(true, HookSetupStatus::Disconnected).is_ok());
 
-        assert!(ensure_claude_can_reconnect(false, HookSetupStatus::Disconnected).is_err());
+        assert!(ensure_codex_can_reconnect(false, HookSetupStatus::Disconnected).is_err());
         for setup in [
             HookSetupStatus::Checking,
+            HookSetupStatus::ReviewRequired,
             HookSetupStatus::Ready,
-            HookSetupStatus::ClaudeNotFound,
+            HookSetupStatus::CodexNotFound,
             HookSetupStatus::DisconnectError,
             HookSetupStatus::Error,
         ] {
-            assert!(ensure_claude_can_reconnect(true, setup).is_err());
+            assert!(ensure_codex_can_reconnect(true, setup).is_err());
         }
     }
 
@@ -1060,10 +1104,10 @@ mod tests {
 
     #[test]
     fn retry_result_maps_every_install_outcome() {
-        assert!(retry_setup_result(&hook_install::InstallOutcome::Installed).is_ok());
-        assert!(retry_setup_result(&hook_install::InstallOutcome::AlreadyInstalled).is_ok());
-        assert!(retry_setup_result(&hook_install::InstallOutcome::ClaudeNotFound).is_err());
-        assert!(retry_setup_result(&hook_install::InstallOutcome::Error("test".into())).is_err());
+        assert!(retry_setup_result(&codex_install::InstallOutcome::Installed).is_ok());
+        assert!(retry_setup_result(&codex_install::InstallOutcome::AlreadyInstalled).is_ok());
+        assert!(retry_setup_result(&codex_install::InstallOutcome::CodexNotFound).is_err());
+        assert!(retry_setup_result(&codex_install::InstallOutcome::Error("test".into())).is_err());
     }
 
     #[test]
@@ -1075,5 +1119,35 @@ mod tests {
         assert!(status.begin_hook_setup().is_ok());
         assert_eq!(status.hook_setup(), HookSetupStatus::Checking);
         assert!(status.begin_hook_setup().is_err());
+    }
+
+    #[test]
+    fn codex_setup_requires_observed_signal_and_never_overrides_errors() {
+        assert_eq!(
+            observed_setup_status(HookSetupStatus::ReviewRequired, None),
+            HookSetupStatus::ReviewRequired
+        );
+        assert_eq!(
+            observed_setup_status(HookSetupStatus::ReviewRequired, Some(1)),
+            HookSetupStatus::Ready
+        );
+        for setup in [
+            HookSetupStatus::Checking,
+            HookSetupStatus::Error,
+            HookSetupStatus::Disconnected,
+            HookSetupStatus::DisconnectError,
+            HookSetupStatus::CodexNotFound,
+        ] {
+            assert_eq!(observed_setup_status(setup, Some(1)), setup);
+        }
+    }
+
+    #[test]
+    fn desktop_entrypoints_never_call_the_legacy_claude_installer() {
+        let production = include_str!("lib.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(!production.contains("hook_install::"));
+        assert!(!production.contains("disconnect_claude"));
+        assert!(!production.contains("reconnect_claude"));
+        assert!(production.contains("codex_install::ensure_hook_installed"));
     }
 }

@@ -35,7 +35,7 @@ test("every desktop command used by the UI is registered", () => {
     "disable_monitoring",
     "show_onboarding_window",
     "retry_monitoring_setup",
-    "reconnect_claude",
+    "reconnect_codex",
     "get_launch_at_login",
     "set_launch_at_login",
     "test_notification",
@@ -43,7 +43,7 @@ test("every desktop command used by the UI is registered", () => {
     "choose_diagnostics_destination",
     "get_diagnostics_snapshot",
     "export_diagnostics",
-    "disconnect_claude",
+    "disconnect_codex",
   ];
 
   for (const command of expected) {
@@ -71,6 +71,7 @@ test("diagnostics require a privacy preview and an explicit destination", () => 
     "contains_prompt_content",
     "contains_file_or_project_paths",
     "contains_claude_session_identifiers",
+    "contains_codex_session_identifiers",
     "contains_raw_application_logs",
     "uploaded_automatically",
   ]) {
@@ -79,7 +80,7 @@ test("diagnostics require a privacy preview and an explicit destination", () => 
 });
 
 test("destructive support actions require a second click", () => {
-  assert.match(app, /armDestructiveButton\(disconnectClaudeButton/);
+  assert.match(app, /armDestructiveButton\(disconnectCodexButton/);
   assert.match(app, /armDestructiveButton\(clearHistoryButton/);
   assert.match(app, /setTimeout\(resetDestructiveButtons,\s*6000\)/);
 });
@@ -87,7 +88,7 @@ test("destructive support actions require a second click", () => {
 test("Reconnect and failed-disconnect recovery use distinct commands", () => {
   assert.match(
     app,
-    /setup\s*===\s*"disconnected"\s*\?\s*"reconnect_claude"\s*:\s*"retry_monitoring_setup"/,
+    /setup\s*===\s*"disconnected"\s*\?\s*"reconnect_codex"\s*:\s*"retry_monitoring_setup"/,
   );
 
   const startHandler = app.slice(app.indexOf('startMonitoringButton.addEventListener("click"'));
@@ -98,20 +99,10 @@ test("Reconnect and failed-disconnect recovery use distinct commands", () => {
   assert.match(repairHandler, /setup\s*===\s*"disconnect_error"/);
 });
 
-test("Reconnect installs before clearing durable disconnect and never resumes", () => {
-  const start = lib.indexOf("async fn reconnect_claude(");
-  const end = lib.indexOf("async fn disconnect_claude(", start);
-  assert.ok(start >= 0 && end > start, "missing isolated reconnect command");
-  const command = lib.slice(start, end);
-
-  const installIndex = command.indexOf("hook_install::ensure_hook_installed");
-  const persistIndex = command.indexOf("set_claude_disconnected_and_save(false)");
-  const readyIndex = command.lastIndexOf("HookSetupStatus::Ready");
-  assert.ok(installIndex >= 0 && persistIndex > installIndex && readyIndex > persistIndex);
-  assert.match(command, /lifecycle\.lock\(\)\.await/);
-  assert.match(command, /ensure_claude_can_reconnect/);
-  assert.match(command, /hook_install::disconnect_claude/);
-  assert.doesNotMatch(command, /set_monitoring_enabled_and_save|monitoring_enabled\.store/);
+test("the shipped UI has no Claude control or invocation", () => {
+  assert.doesNotMatch(html, /claude/i);
+  assert.doesNotMatch(app, /["'](?:reconnect|disconnect)_claude["']/);
+  assert.doesNotMatch(app, /["']claude_not_found["']/);
 });
 
 test("active monitoring can always be paused while setup needs attention", () => {
@@ -128,10 +119,10 @@ test("a failed durable pause is reported as paused for the current run", () => {
   assert.match(app, /If you quit and reopen it, monitoring may turn back on/);
 });
 
-test("a user can disconnect Claude before accepting monitoring", () => {
+test("a user can disconnect Codex before accepting monitoring", () => {
   const supportRefresh = app.slice(app.indexOf("function renderSupportStatus(status)"));
   const disconnectRule = supportRefresh.match(
-    /disconnectClaudeButton\.disabled\s*=([\s\S]*?);/,
+    /disconnectCodexButton\.disabled\s*=([\s\S]*?);/,
   )?.[1];
   assert.ok(disconnectRule, "missing Disconnect availability rule");
   assert.doesNotMatch(disconnectRule, /configured/);
@@ -149,7 +140,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function createUi() {
+function createUi({ monitoring = {}, stored = {} } = {}) {
   const elements = new Map();
   const timers = new Map();
   const handlers = new Map();
@@ -181,6 +172,7 @@ function createUi() {
     monitoring: {
       configured: true, enabled: true, tracking: false, setup: "ready",
       app_version: "0.2.0", history: "ready", last_signal_at: null,
+      provider: "codex", ...monitoring,
     },
     intensity: 50,
   };
@@ -192,7 +184,10 @@ function createUi() {
     set_intensity: ({ level }) => { backend.intensity = level; },
     get_launch_at_login: () => false,
     disable_monitoring: () => { backend.monitoring.enabled = false; },
-    enable_monitoring: () => { backend.monitoring.enabled = true; },
+    enable_monitoring: () => {
+      backend.monitoring.enabled = true;
+      backend.monitoring.configured = true;
+    },
   };
   const context = vm.createContext({
     window: {
@@ -211,7 +206,10 @@ function createUi() {
       getElementById: (id) => elements.get(id),
       addEventListener() {},
     },
-    localStorage: { getItem() { return null; }, setItem() {} },
+    localStorage: {
+      getItem: (key) => stored[key] ?? null,
+      setItem: (key, value) => { stored[key] = value; },
+    },
     setTimeout(callback, delay) {
       const id = ++timerId;
       timers.set(id, { callback, delay });
@@ -357,7 +355,7 @@ test("attention illustration overrides session activity and recovers to the late
   await ui.flush();
   ui.runTimers(300);
   assert.equal(ui.element("blob-container").innerHTML, "fresh");
-  for (const setup of ["error", "disconnect_error", "claude_not_found"]) {
+  for (const setup of ["error", "disconnect_error", "codex_not_found"]) {
     ui.backend.monitoring.setup = setup;
     await ui.call("refresh()");
     ui.runTimers(300);
@@ -486,4 +484,163 @@ test("a recovered connection cancels a stale attention transition", async () => 
   ui.runTimers(300);
   assert.equal(ui.element("blob-container").innerHTML, "calm");
   assert.equal(ui.element("blob-container").style.opacity, "1");
+});
+
+test("a previously enabled monitor waits neutrally for Codex without claiming setup must be repeated", async () => {
+  const ui = createUi({ monitoring: { setup: "review_required" } });
+  await ui.flush();
+  ui.runTimers(300);
+  assert.equal(ui.element("monitoring-status").textContent, "Waiting for Codex");
+  assert.equal(ui.element("monitoring-status").dataset.tone, "checking");
+  assert.equal(ui.element("blob-container").innerHTML, "calm");
+  assert.equal(ui.element("start-monitoring").hidden, false);
+  assert.equal(ui.element("start-monitoring").disabled, true);
+  assert.equal(ui.element("start-monitoring").textContent, "Waiting for Codex");
+
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  assert.equal(ui.element("support-monitoring").textContent, "Waiting for Codex");
+  assert.equal(ui.element("support-codex").textContent, "Waiting for Codex");
+  assert.match(ui.element("support-feedback").textContent, /Send a message in Codex\. If no signal arrives, check Settings → Hooks/);
+  assert.doesNotMatch(ui.element("support-feedback").textContent, /review Breather/);
+  assert.equal(ui.element("toggle-monitoring").disabled, false, "previously enabled monitoring remains pausable");
+  assert.equal(ui.element("disconnect-codex").disabled, false, "review can be declined by disconnecting");
+
+  const before = ui.calls.length;
+  await ui.element("start-monitoring").dispatch("click");
+  assert.equal(ui.calls.length, before, "an untrusted setup cannot start or repair via the disabled Start button");
+
+  ui.backend.monitoring.setup = "ready";
+  ui.backend.monitoring.last_signal_at = Date.now();
+  await ui.call("refresh()");
+  assert.equal(ui.element("monitoring-status").textContent, "Monitoring");
+  assert.equal(ui.element("support-feedback").textContent, "Codex connected.");
+  assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
+});
+
+test("the first Codex signal unlocks Start but does not start monitoring", async () => {
+  const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
+  await ui.flush();
+  assert.equal(ui.element("monitoring-status").textContent, "Finish Codex setup");
+  assert.equal(ui.element("start-monitoring").textContent, "Review hooks in Codex");
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  assert.equal(ui.element("support-monitoring").textContent, "Not started");
+  assert.match(ui.element("support-feedback").textContent, /review Breather, then send a message/);
+  assert.equal(ui.element("toggle-monitoring").disabled, true);
+
+  ui.backend.monitoring.setup = "ready";
+  ui.backend.monitoring.last_signal_at = Date.now();
+  await ui.call("refresh()");
+  assert.equal(ui.element("monitoring-status").textContent, "Ready to monitor");
+  assert.equal(ui.element("start-monitoring").textContent, "Start monitoring");
+  assert.equal(ui.element("start-monitoring").disabled, false);
+  assert.equal(ui.element("support-codex").textContent, "Connected");
+  assert.equal(ui.element("support-last-signal").textContent, "Just now");
+  assert.equal(ui.element("support-feedback").textContent, "Codex connected.");
+  assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
+
+  ui.element("intensity-slider").value = "64";
+  await ui.element("start-monitoring").dispatch("click");
+  await ui.flush();
+  assert.equal(ui.backend.monitoring.enabled, true);
+  assert.equal(ui.backend.monitoring.configured, true);
+  assert.equal(ui.backend.intensity, 64);
+  assert.equal(ui.element("monitoring-status").textContent, "Monitoring");
+});
+
+test("neither a legacy Claude onboarding hint nor a Codex UI hint authorizes monitoring", async () => {
+  for (const key of ["breather-onboarding-v1", "breather-codex-onboarding-v1"]) {
+    const ui = createUi({
+      monitoring: { configured: false, enabled: false },
+      stored: { [key]: "complete" },
+    });
+    await ui.flush();
+    assert.equal(ui.element("monitoring-status").textContent, "Ready to monitor");
+    assert.equal(ui.element("start-monitoring").textContent, "Start monitoring");
+    assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
+    ui.element("intensity-slider").value = "72";
+    ui.element("intensity-slider").dispatch("change");
+    ui.runTimers();
+    await ui.flush();
+    assert.equal(ui.calls.some(({ command }) => command === "set_intensity"), false);
+  }
+});
+
+test("a paused monitor cannot resume while Codex review is pending", async () => {
+  const ui = createUi({ monitoring: { setup: "review_required", enabled: false } });
+  await ui.flush();
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  assert.equal(ui.element("toggle-monitoring").disabled, true);
+  await ui.element("toggle-monitoring").dispatch("click");
+  assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
+  assert.equal(ui.backend.monitoring.enabled, false);
+
+  ui.backend.monitoring.setup = "ready";
+  ui.backend.monitoring.last_signal_at = Date.now();
+  await ui.call("refresh()");
+  assert.equal(ui.element("monitoring-status").textContent, "Paused");
+  assert.equal(ui.element("toggle-monitoring").disabled, false);
+  assert.equal(ui.element("start-monitoring").textContent, "Resume monitoring");
+  assert.equal(ui.backend.monitoring.enabled, false);
+  assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
+});
+
+test("reconnecting Codex presents review instructions without claiming it is ready or resuming", async () => {
+  const ui = createUi({ monitoring: { setup: "disconnected", enabled: false } });
+  ui.handlers.set("reconnect_codex", () => { ui.backend.monitoring.setup = "review_required"; });
+  await ui.flush();
+  assert.equal(ui.element("start-monitoring").textContent, "Reconnect Codex");
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  await ui.element("repair-setup").dispatch("click");
+  assert.equal(ui.calls.filter(({ command }) => command === "reconnect_codex").length, 1);
+  assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
+  assert.equal(ui.backend.monitoring.enabled, false);
+  assert.equal(ui.element("monitoring-status").textContent, "Waiting for Codex");
+  assert.match(ui.element("support-feedback").textContent, /Settings → Hooks/);
+  assert.doesNotMatch(ui.element("support-feedback").textContent, /ready|reconnected/i);
+});
+
+test("missing Codex offers setup recovery with no Claude commands", async () => {
+  const ui = createUi({ monitoring: { setup: "codex_not_found", configured: false, enabled: false } });
+  ui.handlers.set("retry_monitoring_setup", () => { ui.backend.monitoring.setup = "review_required"; });
+  await ui.flush();
+  assert.equal(ui.element("monitoring-status").textContent, "Open Codex to connect");
+  assert.equal(ui.element("start-monitoring").textContent, "Retry setup");
+  await ui.element("start-monitoring").dispatch("click");
+  assert.equal(ui.element("monitoring-status").textContent, "Finish Codex setup");
+  assert.equal(ui.calls.some(({ command }) => command.includes("claude")), false);
+});
+
+test("disconnecting Codex requires confirmation and does not call legacy provider controls", async () => {
+  const ui = createUi();
+  ui.handlers.set("disconnect_codex", () => {
+    ui.backend.monitoring.setup = "disconnected";
+    ui.backend.monitoring.enabled = false;
+  });
+  await ui.flush();
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  await ui.element("disconnect-codex").dispatch("click");
+  assert.equal(ui.calls.some(({ command }) => command === "disconnect_codex"), false);
+  await ui.element("disconnect-codex").dispatch("click");
+  assert.equal(ui.calls.filter(({ command }) => command === "disconnect_codex").length, 1);
+  assert.equal(ui.calls.some(({ command }) => command.includes("claude")), false);
+  assert.equal(ui.element("monitoring-status").textContent, "Codex connection · Paused");
+});
+
+test("Codex review instructions return when reopening Help and do not replace an action failure", async () => {
+  const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
+  await ui.flush();
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  ui.handlers.set("test_notification", () => { throw new Error("unavailable"); });
+  await ui.element("test-notification").dispatch("click");
+  assert.match(ui.element("support-feedback").textContent, /could not be completed/);
+  ui.element("close-support").dispatch("click");
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  assert.match(ui.element("support-feedback").textContent, /Settings → Hooks/);
 });

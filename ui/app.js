@@ -13,7 +13,7 @@ const openSupportButton = document.getElementById("open-support");
 const closeSupportButton = document.getElementById("close-support");
 const supportVersion = document.getElementById("support-version");
 const supportMonitoring = document.getElementById("support-monitoring");
-const supportClaude = document.getElementById("support-claude");
+const supportCodex = document.getElementById("support-codex");
 const supportLastSignal = document.getElementById("support-last-signal");
 const supportHistory = document.getElementById("support-history");
 const supportFeedback = document.getElementById("support-feedback");
@@ -22,7 +22,7 @@ const toggleLaunchAtLoginButton = document.getElementById("toggle-launch-at-logi
 const testNotificationButton = document.getElementById("test-notification");
 const repairSetupButton = document.getElementById("repair-setup");
 const exportDiagnosticsButton = document.getElementById("export-diagnostics");
-const disconnectClaudeButton = document.getElementById("disconnect-claude");
+const disconnectCodexButton = document.getElementById("disconnect-codex");
 const clearHistoryButton = document.getElementById("clear-history");
 
 const sessionValueEl = document.getElementById("session-value");
@@ -42,8 +42,9 @@ let latestMonitoringState = null;
 let pauseNeedsPersistence = false;
 let intensityFeedbackTimer = null;
 const PAUSE_RESTART_WARNING = "Paused. Keep Breather open for now. If you quit and reopen it, monitoring may turn back on.";
+const CODEX_REVIEW_INSTRUCTIONS = "In Codex, open Settings → Hooks, review Breather, then send a message.";
+const CODEX_WAITING_INSTRUCTIONS = "Send a message in Codex. If no signal arrives, check Settings → Hooks.";
 let onboardingComplete = false;
-let enableMonitoringPromise = null;
 let supportVisible = false;
 let launchAtLoginEnabled = null;
 let diagnosticsPreview = null;
@@ -54,11 +55,11 @@ let refreshRequested = false;
 let supportRefreshRevision = 0;
 
 try {
-  onboardingComplete = localStorage.getItem("breather-onboarding-v1") === "complete";
+  onboardingComplete = localStorage.getItem("breather-codex-onboarding-v1") === "complete";
 } catch {}
 
 function isMonitoringConfigured() {
-  return latestMonitoringState?.configured ?? onboardingComplete;
+  return latestMonitoringState?.configured === true;
 }
 
 function formatMinutes(min) {
@@ -83,8 +84,10 @@ function hasStorageIssue() {
 
 function renderBlob() {
   const needsAttention = hasStorageIssue() ||
-    ["error", "disconnect_error", "claude_not_found"].includes(latestMonitoringState?.setup);
-  const stateKey = needsAttention ? "attention" : STATE_MAP[latestCharacter].blob;
+    ["error", "disconnect_error", "codex_not_found"].includes(latestMonitoringState?.setup);
+  const stateKey = needsAttention
+    ? "attention"
+    : latestMonitoringState?.setup === "review_required" ? "calm" : STATE_MAP[latestCharacter].blob;
 
   if (stateKey !== currentBlobState) {
     clearTimeout(blobTransitionTimer);
@@ -115,23 +118,18 @@ function updateMonitoringStatus(status) {
     return;
   }
 
-  // Backend state is the durable source of truth. localStorage remains only
-  // as a one-release migration hint for the earlier Start implementation.
+  // Only the backend can confirm an explicit Start. The UI hint controls
+  // window presentation, never permission to begin monitoring.
   if (status.configured) {
     onboardingComplete = true;
     try {
-      localStorage.setItem("breather-onboarding-v1", "complete");
+      localStorage.setItem("breather-codex-onboarding-v1", "complete");
     } catch {}
   }
 
   if (status.setup === "ready") {
     if (!status.configured) {
-      if (onboardingComplete) {
-        setMonitoringMessage("Restoring monitoring…", "checking");
-        resumeMonitoring();
-      } else {
-        setMonitoringMessage("Ready to monitor", "ok");
-      }
+      setMonitoringMessage("Ready to monitor", "ok");
     } else if (pauseNeedsPersistence) {
       setMonitoringMessage("Paused · Keep Breather open", "attention");
     } else if (hasStorageIssue()) {
@@ -145,18 +143,20 @@ function updateMonitoringStatus(status) {
       setMonitoringMessage("Paused", "attention");
     }
   } else if (status.setup === "disconnected") {
-    setMonitoringMessage("Claude connection · Paused", "attention");
+    setMonitoringMessage("Codex connection · Paused", "attention");
   } else if (status.setup === "disconnect_error") {
-    setMonitoringMessage("Claude disconnect needs attention", "error");
-  } else if (status.setup === "claude_not_found") {
+    setMonitoringMessage("Codex disconnect needs attention", "error");
+  } else if (status.setup === "review_required") {
+    setMonitoringMessage(status.configured ? "Waiting for Codex" : "Finish Codex setup", "checking");
+  } else if (status.setup === "codex_not_found") {
     setMonitoringMessage(
-      status.configured ? "Claude connection needs attention" : "Open Claude Code to connect",
+      status.configured ? "Codex connection needs attention" : "Open Codex to connect",
       "attention",
     );
   } else if (status.setup === "error") {
     setMonitoringMessage("Setup needs attention", "error");
   } else {
-    setMonitoringMessage("Connecting to Claude…", "checking");
+    setMonitoringMessage("Connecting to Codex…", "checking");
   }
 
   updateStartControl();
@@ -185,11 +185,11 @@ function updateStartControl() {
   const setup = latestMonitoringState?.setup;
   const configured = isMonitoringConfigured();
   const setupNeedsRetry =
-    setup === "claude_not_found" ||
+    setup === "codex_not_found" ||
     setup === "error" ||
     setup === "disconnected" ||
     setup === "disconnect_error";
-  const showAction = !configured || setupNeedsRetry || latestMonitoringState?.enabled === false;
+  const showAction = !configured || setupNeedsRetry || setup === "review_required" || latestMonitoringState?.enabled === false;
   startMonitoringButton.hidden = !showAction;
   footerLine.hidden = showAction;
 
@@ -203,30 +203,20 @@ function updateStartControl() {
     startMonitoringButton.textContent = "Loading settings…";
   } else if (setup === "disconnected") {
     startMonitoringButton.disabled = false;
-    startMonitoringButton.textContent = "Reconnect Claude";
+    startMonitoringButton.textContent = "Reconnect Codex";
   } else if (setup === "disconnect_error") {
     startMonitoringButton.disabled = false;
     startMonitoringButton.textContent = "Retry disconnect";
-  } else if (setup === "claude_not_found" || setup === "error") {
+  } else if (setup === "review_required") {
+    startMonitoringButton.disabled = true;
+    startMonitoringButton.textContent = configured ? "Waiting for Codex" : "Review hooks in Codex";
+  } else if (setup === "codex_not_found" || setup === "error") {
     startMonitoringButton.disabled = false;
     startMonitoringButton.textContent = "Retry setup";
   } else {
     startMonitoringButton.disabled = true;
     startMonitoringButton.textContent = "Connecting…";
   }
-}
-
-function resumeMonitoring() {
-  if (enableMonitoringPromise || latestMonitoringState?.setup !== "ready") return;
-
-  enableMonitoringPromise = invoke("enable_monitoring")
-    .then(() => refresh())
-    .catch(() => {
-      setMonitoringMessage("Monitoring needs attention", "error");
-    })
-    .finally(() => {
-      enableMonitoringPromise = null;
-    });
 }
 
 function refresh() {
@@ -351,7 +341,11 @@ function historyStatusLabel(status) {
 }
 
 function setupRecoveryCommand(setup) {
-  return setup === "disconnected" ? "reconnect_claude" : "retry_monitoring_setup";
+  return setup === "disconnected" ? "reconnect_codex" : "retry_monitoring_setup";
+}
+
+function codexConnectionInstructions() {
+  return isMonitoringConfigured() ? CODEX_WAITING_INSTRUCTIONS : CODEX_REVIEW_INSTRUCTIONS;
 }
 
 function renderSupportStatus(status) {
@@ -360,35 +354,41 @@ function renderSupportStatus(status) {
     supportMonitoring.textContent = !status.configured
       ? "Not started"
       : status.enabled
-        ? status.setup === "ready" ? "Monitoring" : "Needs attention"
+        ? status.setup === "ready" ? "Monitoring" : status.setup === "review_required" ? "Waiting for Codex" : "Needs attention"
         : "Paused";
-    const claudeLabels = {
+    const codexLabels = {
       checking: "Checking",
       ready: "Connected",
       disconnected: "Disconnected",
       disconnect_error: "Disconnect needs attention",
-      claude_not_found: "Not found",
+      codex_not_found: "Not found",
+      review_required: status.configured ? "Waiting for Codex" : "Review in Codex",
       error: "Needs attention",
     };
-    supportClaude.textContent = claudeLabels[status.setup] || "Checking";
+    supportCodex.textContent = codexLabels[status.setup] || "Checking";
     supportLastSignal.textContent = formatSignalTime(status.last_signal_at);
     supportHistory.textContent = historyStatusLabel(status.history);
     toggleMonitoringButton.textContent = status.enabled ? "Pause monitoring" : "Resume monitoring";
-    // A running monitor must always remain pausable, even while Claude setup
+    // A running monitor must always remain pausable, even while Codex setup
     // is being checked or needs repair. Only Resume depends on a ready hook.
     toggleMonitoringButton.disabled =
       !status.configured || (!status.enabled && status.setup !== "ready");
     repairSetupButton.textContent =
       status.setup === "disconnected"
-        ? "Reconnect Claude"
+        ? "Reconnect Codex"
         : status.setup === "disconnect_error"
           ? "Retry disconnect"
           : "Repair setup";
     repairSetupButton.disabled = status.setup === "checking";
-    disconnectClaudeButton.disabled =
+    disconnectCodexButton.disabled =
       status.setup === "checking" ||
       status.setup === "disconnected" ||
-      status.setup === "claude_not_found";
+      status.setup === "codex_not_found";
+    if (status.setup === "review_required" && !supportFeedback.textContent) {
+      setSupportFeedback(codexConnectionInstructions());
+    } else if (status.setup !== "review_required" && [CODEX_REVIEW_INSTRUCTIONS, CODEX_WAITING_INSTRUCTIONS].includes(supportFeedback.textContent)) {
+      setSupportFeedback(status.setup === "ready" ? "Codex connected." : "", status.setup === "ready" ? "ok" : "neutral");
+    }
   }
 }
 
@@ -444,8 +444,8 @@ async function runSupportAction(
   setSupportFeedback(pendingText);
   try {
     await action();
-    setSupportFeedback(successText, "ok");
     await refresh();
+    setSupportFeedback(typeof successText === "function" ? successText() : successText, "ok");
     return true;
   } catch {
     // Re-read state before describing a fail-closed action. A disk error may
@@ -465,8 +465,8 @@ function resetDestructiveButtons() {
   destructiveResetTimer = null;
   clearHistoryButton.dataset.confirming = "false";
   clearHistoryButton.textContent = "Delete local history";
-  disconnectClaudeButton.dataset.confirming = "false";
-  disconnectClaudeButton.textContent = "Disconnect Claude";
+  disconnectCodexButton.dataset.confirming = "false";
+  disconnectCodexButton.textContent = "Disconnect Codex";
 }
 
 function armDestructiveButton(button, confirmationText) {
@@ -484,6 +484,7 @@ closeSupportButton.addEventListener("click", () => showSupport(false));
 
 toggleMonitoringButton.addEventListener("click", async () => {
   const enabled = !!latestMonitoringState?.enabled;
+  if (!isMonitoringConfigured() || (!enabled && latestMonitoringState?.setup !== "ready")) return;
   await runSupportAction(
     toggleMonitoringButton,
     enabled ? "Pausing…" : "Resuming…",
@@ -529,16 +530,18 @@ repairSetupButton.addEventListener("click", () => {
   return runSupportAction(
     repairSetupButton,
     reconnecting
-      ? "Reconnecting Claude…"
+      ? "Reconnecting Codex…"
       : retryingDisconnect
         ? "Retrying disconnect…"
-        : "Checking Claude setup…",
+        : "Checking Codex setup…",
     () => invoke(setupRecoveryCommand(setup)),
-    reconnecting
-      ? "Claude reconnected. Monitoring is still paused."
-      : retryingDisconnect
-        ? "Claude disconnected. Monitoring remains paused."
-        : "Claude setup is ready.",
+    () => latestMonitoringState?.setup === "review_required"
+      ? codexConnectionInstructions()
+      : reconnecting
+        ? "Codex reconnected. Monitoring is still paused."
+        : retryingDisconnect
+          ? "Codex disconnected. Monitoring remains paused."
+          : "Codex setup is ready.",
   );
 });
 
@@ -553,6 +556,7 @@ exportDiagnosticsButton.addEventListener("click", async () => {
         privacy.contains_prompt_content === false &&
         privacy.contains_file_or_project_paths === false &&
         privacy.contains_claude_session_identifiers === false &&
+        privacy.contains_codex_session_identifiers === false &&
         privacy.contains_raw_application_logs === false &&
         privacy.uploaded_automatically === false;
       if (!isSafe) throw new Error("unsafe diagnostic contract");
@@ -594,27 +598,27 @@ exportDiagnosticsButton.addEventListener("click", async () => {
   }
 });
 
-disconnectClaudeButton.addEventListener("click", async () => {
-  if (!armDestructiveButton(disconnectClaudeButton, "Click again to disconnect")) {
-    setSupportFeedback("History is preserved. Only Breather’s Claude hooks will be removed.");
+disconnectCodexButton.addEventListener("click", async () => {
+  if (!armDestructiveButton(disconnectCodexButton, "Click again to disconnect")) {
+    setSupportFeedback("History is preserved. Only Breather’s Codex hooks will be removed.");
     return;
   }
   resetDestructiveButtons();
   await runSupportAction(
-    disconnectClaudeButton,
-    "Disconnecting Claude…",
-    () => invoke("disconnect_claude"),
-    "Claude disconnected. Your history was preserved.",
+    disconnectCodexButton,
+    "Disconnecting Codex…",
+    () => invoke("disconnect_codex"),
+    "Codex disconnected. Your history was preserved.",
     () =>
       latestMonitoringState?.enabled === false
-        ? "Claude stayed connected, but monitoring is paused for this run. The pause was not saved."
-        : "Claude could not be disconnected safely.",
+        ? "Codex stayed connected, but monitoring is paused for this run. The pause was not saved."
+        : "Codex could not be disconnected safely.",
   );
 });
 
 clearHistoryButton.addEventListener("click", async () => {
   if (!armDestructiveButton(clearHistoryButton, "Click again to permanently delete")) {
-    setSupportFeedback("This deletes Breather activity only. Claude settings are unchanged.");
+    setSupportFeedback("This deletes Breather activity only. Codex settings are unchanged.");
     return;
   }
   resetDestructiveButtons();
@@ -636,7 +640,7 @@ slider.addEventListener("change", () => scheduleIntensitySave(0));
 startMonitoringButton.addEventListener("click", async () => {
   const setup = latestMonitoringState?.setup;
   if (setup !== "ready") {
-    if (setup === "checking") return;
+    if (!setup || setup === "checking" || setup === "review_required") return;
 
     startMonitoringButton.disabled = true;
     startMonitoringButton.textContent = "Checking…";
@@ -658,7 +662,7 @@ startMonitoringButton.addEventListener("click", async () => {
     lastSavedIntensity = level;
     onboardingComplete = true;
     try {
-      localStorage.setItem("breather-onboarding-v1", "complete");
+      localStorage.setItem("breather-codex-onboarding-v1", "complete");
     } catch {}
     updateIntensitySaveStatus();
     latestMonitoringState = { ...latestMonitoringState, configured: true, enabled: true };

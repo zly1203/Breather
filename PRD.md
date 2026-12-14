@@ -95,19 +95,20 @@ is for you.
 ### Form factor
 
 **macOS menubar app** (Tauri), listening to AI coding activity via
-Claude Code hooks.
+local Codex hooks. The legacy Claude adapter remains in source, inactive in
+the current Codex-first desktop build.
 
 - A small menubar icon; click to open the status window.
 - No Dock icon. Stays out of the way.
 - Launch-at-login is available as an explicit choice in Help.
-- Local Codex is the next integration, reflecting the founder's mixed workflow.
-  It is not implemented in this snapshot; cloud orchestration is excluded.
+- Codex is the current implementation priority; cloud orchestration and live
+  mixed-provider acceptance are excluded from this milestone.
 
 ### Architecture
 
 ```
-Claude Code (Submit + Stop hooks)
-    │  hook.sh → HTTP POST
+Local Codex (Submit / Stop / Interrupt / SessionEnd hooks)
+    │  codex.sh → authenticated loopback HTTP POST
     ▼
 Breather menubar app (Tauri, localhost:17422)
     ├── Rust backend
@@ -128,6 +129,8 @@ Breather menubar app (Tauri, localhost:17422)
 
 Hook setup runs automatically, but lifecycle events are acknowledged
 without being recorded until the user explicitly clicks **Start monitoring**.
+Setup remains pending until Codex hooks have been reviewed by the user and a
+verified local signal is observed. Breather never grants hook trust itself.
 The UI exposes checking, ready, Monitoring, Paused, not-found, and error states,
 with a safe retry path. Working and between-turn states share the Monitoring
 label; the illustrations and statistics communicate activity without a second
@@ -140,14 +143,14 @@ remains available and applies changes to the current work period immediately.
 
 Not just a clock. Tracks:
 
-- Active duration on one global human timeline. Overlapping Claude
+- Active duration on one global timeline. Overlapping Codex
   sessions never multiply the clock.
 - Interaction count (one accepted UserPromptSubmit = one interaction;
   Stop never increments it).
 - Prompting density over a sliding window, based on submissions rather
   than clustered background completions.
 - Values estimate observed tool activity, not verified human attention.
-  Current Claude can emit automatic Submit events. Autonomous loops, work
+  Providers can emit automatic Submit events. Autonomous loops, work
   while away, and mixed-tool coverage require explicit compatibility testing;
   the current candidate must not promise human-only interaction counts.
 - A five-minute all-idle gap resets continuous fatigue without splitting
@@ -172,7 +175,7 @@ Pomodoro timer. The dimensions are:
 When the combined score crosses the user's threshold, Breather uses
 an accepted Stop event as the natural delivery boundary and then picks
 a message. The score check and cooldown reservation are atomic, so
-several Claude sessions finishing together can produce at most one
+several Codex tasks finishing together can produce at most one
 reminder. Reminders have a jittered cooldown to avoid habituation.
 
 #### F3. Continuous intensity control
@@ -204,12 +207,12 @@ the level while paused does not resume monitoring.
 
 #### F6. Safety net
 
-- UserPromptSubmit delivery failures fail open and stay silent so they never
-  interfere with Claude.
-- Stop returns a fixed `systemMessage` when local delivery or persistence
-  fails, nudging the user to check Breather without exposing private content.
-- The app auto-installs its Claude Code hook on first launch
-  (idempotent; preserves other hooks the user has configured).
+- Codex hook delivery failures fail open and stay silent for every event;
+  they never inject context, block a task, or start model work.
+- Interrupt and SessionEnd settle only matched activity and never remind.
+  Missing ending events are bounded by the existing 30-minute safety cap.
+- The app installs only Codex hooks (idempotent; preserves unrelated hooks).
+  Connection and persistence issues are explained in Breather's Help panel.
 
 #### F7. The three characters
 
@@ -255,17 +258,21 @@ shown for ordinary Pause or intentional Disconnect.
 
 Drop `Breather.app` into `/Applications`. On first launch the app:
 
-1. Writes `~/.breather/hook.sh`.
-2. Registers one UserPromptSubmit and one Stop hook in
-   `~/.claude/settings.json`, preserving any other hooks that were there.
-3. Shows **Ready to monitor** and waits for the user to choose sensitivity
+1. Writes `~/.breather/codex.sh`.
+2. Registers UserPromptSubmit, Stop, Interrupt, and SessionEnd in
+   `$CODEX_HOME/hooks.json` (normally `~/.codex/hooks.json`), preserving other hooks.
+3. Shows **Finish Codex setup** until the user reviews hooks in Codex and sends
+   a message. Only a verified signal makes setup ready.
+4. Shows **Ready to monitor** and waits for the user to choose sensitivity
    and click **Start monitoring** before recording activity.
 
-Running Claude Code sessions hot-load the user Hook settings; they do not need
-to be closed. Returning users resume monitoring automatically.
+Returning Codex users retain their Start/Pause choice, but a new Breather
+process waits for a fresh connection signal. Switching from old Claude-only
+history preserves statistics and requires a new explicit Start. No Claude
+configuration is inspected or modified.
 
-No CLI step required. A CLI (`bin/breather.js`) is kept as a
-fallback for `init` / `status` / `uninstall`.
+The legacy CLI (`bin/breather.js`) manages Claude only; it is not a fallback
+for Codex setup. Codex trust review stays in Codex's own UI (or CLI `/hooks`).
 
 ### State
 
@@ -315,13 +322,13 @@ targets for a future evaluation, not current numbers.
 
 ## 8. Scope
 
-### Current 0.2.0 release candidate (unreleased)
+### Current 0.2.0 development snapshot (unreleased)
 
 - Tauri macOS menubar app with a manual universal Intel + Apple silicon
   candidate workflow. Public distribution remains gated on Developer ID
   signing, notarization, clean-device verification, and private beta sign-off.
 - Explicit first-use Start, visible operational status, and setup retry.
-- Claude Code Submit + Stop hooks → HTTP → app.
+- Local Codex Submit/Stop/Interrupt/SessionEnd → authenticated HTTP → app.
 - Session tracking (duration, interaction count, density).
 - Five-dimension fatigue score + intensity-driven threshold.
 - Continuous intensity slider (1 to 100, linear interpolation).
@@ -329,23 +336,22 @@ targets for a future evaluation, not current numbers.
 - Three-character state indicator with cross-fade transitions.
 - Automatic session close and optional summary notification.
 - Rolling history (last 50 sessions).
-- "Interaction not saved" hint through Claude Code's `systemMessage`.
+- Non-blocking, silent hook transport; setup and save feedback stays in the app.
 - Breathing-room UI (Outfit font bundled locally, frosted glass).
 - Local-only diagnostics with allowlisted technical fields and explicit export;
   no automatic upload, remote analytics, session replay, or user account.
 - A compact Help panel with durable Pause/Resume, launch-at-login,
-  notification testing, idempotent Claude repair, persistent disconnect,
+  notification testing, idempotent Codex repair, persistent disconnect,
   privacy-previewed diagnostics export, and separate local-history deletion.
 - Maintainer CI, dependency/advisory checks, release checklist, checksums,
   provenance attestation, and rollback guidance.
 
 ### Next bounded milestone
 
-Add local Codex alongside Claude using the existing shared timeline and two
-small event adapters. Namespace anonymous IDs by provider, show each connection
-separately, and require observed events before claiming it works. Codex trust
-must remain explicit. Handle failure/interruption without producing reminders;
-register only events the installed provider version supports. See [STATUS.md](STATUS.md).
+Finish real Codex acceptance: trusted hooks, explicit Start, multiple local
+tasks, completion/cancel, Pause/Resume and no Claude side effects. Preserve the
+research model and original reminder copy. No mixed-provider coverage is
+claimed until separately implemented and accepted. See [STATUS.md](STATUS.md).
 
 ### Deferred directions
 
