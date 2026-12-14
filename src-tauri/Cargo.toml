@@ -1,6 +1,6 @@
 [package]
 name = "vibe-break"
-version = "0.1.0"
+version = "0.2.0"
 description = "Your AI coding guardian"
 authors = ["you"]
 license-file = "../LICENSE"
@@ -25,8 +25,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 rand = "0.8"
+sha2 = "0.10"
 dirs = "6"
 tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

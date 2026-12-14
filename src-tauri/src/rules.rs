@@ -364,8 +364,19 @@ pub fn claim_fatigue_reminder_at(
     state_mgr: &StateManager,
     now_ms: i64,
     hour: u32,
+    generation: u64,
 ) -> Option<FatigueTrigger> {
     let mut state = state_mgr.state.lock().unwrap();
+    // A Stop may have been accepted immediately before an explicit Pause or
+    // Disconnect acquired this same lock. Recheck durable consent while
+    // reserving the notification so that old work cannot claim a reminder
+    // after the boundary has completed.
+    if !state.monitoring_enabled
+        || state.claude_disconnected
+        || state_mgr.monitoring_generation() != generation
+    {
+        return None;
+    }
     let trigger = evaluate_fatigue_reminder(&state, now_ms, hour)?;
     let cooldown_until = now_ms.saturating_add(jittered_cooldown_ms(state.intensity));
     let session = state.current_session.as_mut()?;
@@ -375,9 +386,9 @@ pub fn claim_fatigue_reminder_at(
     Some(trigger)
 }
 
-pub fn claim_fatigue_reminder(state_mgr: &StateManager) -> Option<FatigueTrigger> {
+pub fn claim_fatigue_reminder(state_mgr: &StateManager, generation: u64) -> Option<FatigueTrigger> {
     let now = Local::now();
-    claim_fatigue_reminder_at(state_mgr, now.timestamp_millis(), now.hour())
+    claim_fatigue_reminder_at(state_mgr, now.timestamp_millis(), now.hour(), generation)
 }
 
 fn severity_from_ratio(ratio: f64) -> Severity {
@@ -451,7 +462,11 @@ mod tests {
 
     fn manager_with_session(session: SessionState) -> StateManager {
         let manager = StateManager::with_data_dir(PathBuf::from("unused-rules-test-state"));
-        manager.state.lock().unwrap().current_session = Some(session);
+        let mut state = manager.state.lock().unwrap();
+        state.monitoring_configured = true;
+        state.monitoring_enabled = true;
+        state.current_session = Some(session);
+        drop(state);
         manager
     }
 
@@ -560,6 +575,11 @@ mod tests {
 
         let build_overlapping = |stop_at: i64| {
             let manager = StateManager::with_data_dir(PathBuf::from("unused-overlap-test"));
+            {
+                let mut state = manager.state.lock().unwrap();
+                state.monitoring_configured = true;
+                state.monitoring_enabled = true;
+            }
             manager.record_event_at(
                 ActivityEventKind::UserPromptSubmit,
                 Some("source-a"),
@@ -592,7 +612,13 @@ mod tests {
 
         let (at, at_outcome) = build_overlapping(START + 45 * 60_000);
         assert!(at_outcome.should_check_fatigue);
-        assert!(claim_fatigue_reminder_at(&at, START + 45 * 60_000, 12).is_some());
+        assert!(claim_fatigue_reminder_at(
+            &at,
+            START + 45 * 60_000,
+            12,
+            at.monitoring_generation()
+        )
+        .is_some());
     }
 
     #[test]
@@ -705,7 +731,8 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             threads.push(std::thread::spawn(move || {
                 barrier.wait();
-                claim_fatigue_reminder_at(&manager, NOW, 12).is_some()
+                claim_fatigue_reminder_at(&manager, NOW, 12, manager.monitoring_generation())
+                    .is_some()
             }));
         }
         let claims = threads
@@ -722,6 +749,69 @@ mod tests {
         let base = base_cooldown_ms(state.intensity) as f64;
         assert!(deadline >= NOW + (base * 0.85) as i64);
         assert!(deadline <= NOW + (base * 1.15) as i64);
+    }
+
+    #[test]
+    fn completed_pause_or_disconnect_blocks_a_previously_eligible_stop_claim() {
+        const NOW: i64 = 20_000_000;
+
+        for disconnected in [false, true] {
+            let manager = manager_with_session(SessionState {
+                start_time: NOW - 45 * 60_000,
+                active_ms: 45 * 60_000,
+                continuous_active_ms: 45 * 60_000,
+                in_flight: vec![crate::state::InFlightTurn {
+                    source_id: Some("source-a".into()),
+                    turn_id: Some("turn-a".into()),
+                    started_at: NOW - 1,
+                    ..crate::state::InFlightTurn::default()
+                }],
+                ..SessionState::default()
+            });
+            let stop = manager.record_event_at(
+                ActivityEventKind::Stop,
+                Some("source-a"),
+                Some("turn-a"),
+                NOW,
+            );
+            assert!(stop.should_check_fatigue);
+
+            // This is the exact problematic interleaving: Stop records first,
+            // then Pause/Disconnect completes before the notification claim.
+            {
+                let mut state = manager.state.lock().unwrap();
+                state.monitoring_enabled = false;
+                state.claude_disconnected = disconnected;
+            }
+            assert!(
+                claim_fatigue_reminder_at(&manager, NOW, 12, manager.monitoring_generation())
+                    .is_none()
+            );
+            let state = manager.state.lock().unwrap();
+            let session = state.current_session.as_ref().unwrap();
+            assert_eq!(session.last_reminder_time, None);
+            assert_eq!(session.reminder_cooldown_until, None);
+        }
+    }
+
+    #[test]
+    fn a_pre_pause_event_cannot_reserve_a_reminder_after_resume() {
+        const NOW: i64 = 20_000_000;
+        let manager = manager_with_session(SessionState {
+            start_time: NOW - 45 * 60_000,
+            active_ms: 45 * 60_000,
+            continuous_active_ms: 45 * 60_000,
+            ..SessionState::default()
+        });
+        let generation = manager.monitoring_generation();
+        // A protected save still pauses this run and invalidates queued work.
+        manager.set_monitoring_enabled_and_save(false).unwrap();
+        manager.state.lock().unwrap().monitoring_enabled = true;
+        assert!(claim_fatigue_reminder_at(&manager, NOW, 12, generation).is_none());
+        let state = manager.state.lock().unwrap();
+        let session = state.current_session.as_ref().unwrap();
+        assert_eq!(session.last_reminder_time, None);
+        assert_eq!(session.reminder_cooldown_until, None);
     }
 
     #[test]

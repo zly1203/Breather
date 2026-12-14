@@ -1,6 +1,6 @@
 {
   "name": "breather-claude-code",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A quiet reminder that you're still human.",
   "bin": {
     "breather": "bin/breather.js"
@@ -10,7 +10,9 @@
     "hook/"
   ],
   "scripts": {
-    "test": "node --test"
+    "preview": "node tools/preview.cjs",
+    "test": "node --test",
+    "tauri": "tauri"
   },
   "keywords": [
     "claude-code",
@@ -21,7 +23,7 @@
   ],
   "license": "SEE LICENSE IN LICENSE",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "private": true,
   "devDependencies": {

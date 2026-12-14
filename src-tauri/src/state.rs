@@ -141,6 +141,19 @@ pub struct AppState {
     pub last_session_summary: Option<SessionSummary>,
     pub history: Vec<SessionSummary>,
     pub intensity: u8, // 1 (gentle). 100 (attentive), default 50
+    /// A successful explicit Start is persisted independently from the
+    /// current on/off preference. This keeps Pause distinct from first-run
+    /// onboarding and avoids treating webview localStorage as authority.
+    pub monitoring_configured: bool,
+    pub monitoring_enabled: bool,
+    /// A deliberate Disconnect is different from Pause: Breather must not
+    /// silently reinstall its Claude hooks on the next launch.
+    pub claude_disconnected: bool,
+    /// Start of an explicit Pause/Disconnect interval that has not yet been
+    /// reconciled by the next accepted Submit. This prevents disabled time
+    /// from being backfilled as active work while preserving the research
+    /// rule that a real >=5 minute idle period is restorative.
+    pub monitoring_inactive_since: Option<i64>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -217,9 +230,27 @@ impl Default for AppState {
             last_session_summary: None,
             history: Vec::new(),
             intensity: 50,
+            monitoring_configured: false,
+            monitoring_enabled: false,
+            claude_disconnected: false,
+            monitoring_inactive_since: None,
             extra: serde_json::Map::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MonitoringPreference {
+    pub configured: bool,
+    pub enabled: bool,
+    pub disconnected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PersistenceHealth {
+    pub enabled: bool,
+    pub write_pending: bool,
+    pub recent_failure: bool,
 }
 
 pub struct StateManager {
@@ -239,6 +270,9 @@ pub struct StateManager {
     // Runtime write failures can happen repeatedly (for example, while a disk
     // is full). The app should explain the problem once without spamming.
     save_failure_reported: AtomicBool,
+    // Runtime tickets are invalidated at every explicit stop boundary, even
+    // if the user resumes before an already queued notification runs.
+    monitoring_generation: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,6 +463,7 @@ impl StateManager {
             persistence_enabled: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             save_failure_reported: AtomicBool::new(false),
+            monitoring_generation: AtomicU64::new(0),
         }
     }
 
@@ -580,20 +615,45 @@ impl StateManager {
         Ok(SaveStatus::Saved)
     }
 
-    /// Ingest one privacy-minimized Claude lifecycle event.
-    ///
-    /// UserPromptSubmit is the single source of interaction and density counts.
-    /// Stop only closes active intervals and provides a natural reminder
-    /// delivery point. Both are idempotent when Claude supplies a turn id.
-    pub fn record_event(
+    pub(crate) fn monitoring_generation(&self) -> u64 {
+        self.monitoring_generation.load(Ordering::Acquire)
+    }
+
+    /// Check consent at the actual OS dispatch boundary, not when the worker
+    /// was queued. Pause uses this same mutex, so it either cancels dispatch
+    /// or completes after submission. The callback must not reenter state or
+    /// wait for user interaction. Already delivered OS banners are unaffected.
+    pub(crate) fn dispatch_if_monitoring<F>(&self, generation: u64, dispatch: F) -> bool
+    where
+        F: FnOnce(),
+    {
+        let state = self.state.lock().unwrap();
+        if self.monitoring_generation() != generation
+            || !state.monitoring_enabled
+            || state.claude_disconnected
+        {
+            return false;
+        }
+        dispatch();
+        true
+    }
+
+    /// Runtime ingestion gate backed by the same mutex as event mutation.
+    /// This closes the Pause race where an HTTP request could observe an old
+    /// atomic flag, wait for the state lock, and otherwise record after Pause
+    /// had already completed.
+    pub fn record_event_when_enabled(
         &self,
         kind: ActivityEventKind,
         source_id: Option<&str>,
         turn_id: Option<&str>,
-    ) -> EventOutcome {
+    ) -> Option<EventOutcome> {
         let mut state = self.state.lock().unwrap();
+        if !state.monitoring_enabled || state.claude_disconnected {
+            return None;
+        }
         let now = now_ms();
-        self.record_event_locked(&mut state, kind, source_id, turn_id, now)
+        Some(self.record_event_locked(&mut state, kind, source_id, turn_id, now))
     }
 
     #[cfg(test)]
@@ -666,7 +726,12 @@ impl StateManager {
                         .current_session
                         .as_ref()
                         .and_then(|session| session.last_all_idle_at);
-                    if let Some(idle_at) = idle_at {
+                    let inactive_since = state.monitoring_inactive_since.take();
+                    if let Some(inactive_since) = inactive_since {
+                        if !is_new_session {
+                            reconcile_explicit_inactive_gap(state, idle_at, inactive_since, now);
+                        }
+                    } else if let Some(idle_at) = idle_at {
                         let gap = bounded_elapsed_ms(idle_at, now);
                         if gap >= RESTORATIVE_BREAK_MS {
                             if let Some(session) = state.current_session.as_mut() {
@@ -813,6 +878,41 @@ impl StateManager {
         duration_minutes_from_ms(projected_today_active_ms(&state, now_ms()))
     }
 
+    pub fn monitoring_preference(&self) -> MonitoringPreference {
+        let state = self.state.lock().unwrap();
+        MonitoringPreference {
+            configured: state.monitoring_configured,
+            enabled: state.monitoring_enabled,
+            disconnected: state.claude_disconnected,
+        }
+    }
+
+    pub fn persistence_health(&self) -> PersistenceHealth {
+        PersistenceHealth {
+            enabled: self.persistence_enabled.load(Ordering::Acquire),
+            write_pending: self.dirty.load(Ordering::Acquire),
+            recent_failure: self.save_failure_reported.load(Ordering::Acquire),
+        }
+    }
+
+    /// Most recent lifecycle signal time for local support UI only. No source
+    /// or turn identifier leaves state and the value is never sent remotely.
+    pub fn last_signal_at(&self) -> Option<i64> {
+        let state = self.state.lock().unwrap();
+        let current = state.current_session.as_ref().and_then(|session| {
+            session
+                .recent_event_receipts
+                .iter()
+                .map(|receipt| receipt.received_at)
+                .max()
+        });
+        let completed = state
+            .last_session_summary
+            .as_ref()
+            .map(|summary| summary.end_time);
+        current.into_iter().chain(completed).max()
+    }
+
     /// Check if the current session has gone stale. If so, close it and return summary.
     pub fn check_and_close_stale(&self) -> Option<SessionSummary> {
         let mut state = self.state.lock().unwrap();
@@ -876,6 +976,127 @@ impl StateManager {
         if matches!(&result, Ok(SaveStatus::Disabled) | Err(_)) && changed {
             state.intensity = previous_intensity;
             self.dirty.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    /// Persist the explicit monitoring preference as one transaction. Start
+    /// permanently records that onboarding was completed; pausing later does
+    /// not send the user back through onboarding. Start rolls back if it cannot
+    /// be made durable. Pause fails closed: it remains effective in this
+    /// process and dirty for retry even when its disk write fails.
+    pub fn set_monitoring_enabled_and_save(&self, enabled: bool) -> Result<SaveStatus, SaveError> {
+        self.set_monitoring_enabled_and_save_at(enabled, now_ms())
+    }
+
+    fn set_monitoring_enabled_and_save_at(
+        &self,
+        enabled: bool,
+        now: i64,
+    ) -> Result<SaveStatus, SaveError> {
+        let mut state = self.state.lock().unwrap();
+        let previous = state.clone();
+
+        if enabled {
+            state.monitoring_configured = true;
+            state.claude_disconnected = false;
+        }
+        state.monitoring_enabled = enabled;
+        let mut changed = state.monitoring_configured != previous.monitoring_configured
+            || state.monitoring_enabled != previous.monitoring_enabled
+            || state.claude_disconnected != previous.claude_disconnected;
+        if !enabled {
+            self.monitoring_generation.fetch_add(1, Ordering::AcqRel);
+            // Pause is a real tracking boundary. Settle the global active
+            // interval now and forget outstanding turns so a late Stop cannot
+            // make time continue growing or claim a reminder after consent was
+            // withdrawn.
+            changed |= begin_monitoring_inactive_period(&mut state, now);
+        }
+        if changed {
+            self.dirty.store(true, Ordering::Release);
+        }
+
+        let result = self.save_locked(&state);
+        if enabled && matches!(&result, Ok(SaveStatus::Disabled) | Err(_)) && changed {
+            *state = previous;
+            self.dirty.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    /// Persist the user's Claude connection intent. Disconnect also pauses
+    /// monitoring at the same durable boundary and settles any active turn.
+    /// If the Disconnect intent cannot be saved, the current run still falls
+    /// back to Pause, but does not claim Claude was disconnected because its
+    /// hooks have not been removed. Clearing Disconnect also rolls back unless
+    /// durable, and never starts monitoring without an explicit Resume/Start.
+    pub fn set_claude_disconnected_and_save(
+        &self,
+        disconnected: bool,
+    ) -> Result<SaveStatus, SaveError> {
+        self.set_claude_disconnected_and_save_at(disconnected, now_ms())
+    }
+
+    fn set_claude_disconnected_and_save_at(
+        &self,
+        disconnected: bool,
+        now: i64,
+    ) -> Result<SaveStatus, SaveError> {
+        let mut state = self.state.lock().unwrap();
+        let previous = state.clone();
+
+        state.claude_disconnected = disconnected;
+        let mut changed = state.claude_disconnected != previous.claude_disconnected;
+        if disconnected {
+            self.monitoring_generation.fetch_add(1, Ordering::AcqRel);
+            state.monitoring_enabled = false;
+            changed |= state.monitoring_enabled != previous.monitoring_enabled;
+            changed |= begin_monitoring_inactive_period(&mut state, now);
+        }
+        if changed {
+            self.dirty.store(true, Ordering::Release);
+        }
+
+        let result = self.save_locked(&state);
+        if matches!(&result, Ok(SaveStatus::Disabled) | Err(_)) && changed {
+            if disconnected {
+                // Hook removal happens only after this transaction succeeds.
+                // Preserve the fail-closed Pause boundary, but restore the
+                // prior connection truth so a failed command cannot report a
+                // Disconnect that never happened.
+                state.claude_disconnected = previous.claude_disconnected;
+            } else {
+                *state = previous;
+            }
+            self.dirty.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    /// Delete Breather's activity history without changing reminder strength,
+    /// onboarding, monitoring preference, schema metadata, or future fields.
+    /// The deletion is only exposed after the replacement state is durable.
+    pub fn clear_activity_and_save(&self) -> Result<SaveStatus, SaveError> {
+        let mut state = self.state.lock().unwrap();
+        let previous = state.clone();
+
+        state.current_session = None;
+        state.monitoring_inactive_since = None;
+        state.today = DayState {
+            extra: previous.today.extra.clone(),
+            ..DayState::default()
+        };
+        state.last_session_summary = None;
+        state.history.clear();
+        self.dirty.store(true, Ordering::Release);
+
+        let result = self.save_locked(&state);
+        if matches!(&result, Ok(SaveStatus::Disabled) | Err(_)) {
+            *state = previous;
+            self.dirty.store(true, Ordering::Release);
+        } else {
+            self.monitoring_generation.fetch_add(1, Ordering::AcqRel);
         }
         result
     }
@@ -1031,11 +1252,14 @@ fn finalize_active_segment(state: &mut AppState, now: i64) -> bool {
     let Some(session) = state.current_session.as_ref() else {
         return false;
     };
-    let Some(start) = session.active_segment_started_at else {
+    if session.active_segment_started_at.is_none() && session.in_flight.is_empty() {
         return false;
-    };
+    }
+    let start = session.active_segment_started_at;
     let end = projected_segment_end(session, now).unwrap_or(now);
-    credit_active_interval(state, start, end);
+    if let Some(start) = start {
+        credit_active_interval(state, start, end);
+    }
     if let Some(session) = state.current_session.as_mut() {
         session.active_segment_started_at = None;
         session.in_flight.clear();
@@ -1043,6 +1267,45 @@ fn finalize_active_segment(state: &mut AppState, now: i64) -> bool {
         session.suppress_reminders_until_idle = false;
     }
     true
+}
+
+/// Establish one explicit non-tracking boundary. Repeated Pause/Disconnect
+/// operations keep the earliest boundary until activity actually resumes.
+fn begin_monitoring_inactive_period(state: &mut AppState, now: i64) -> bool {
+    let mut changed = finalize_active_segment(state, now);
+    if state.current_session.is_some() && state.monitoring_inactive_since.is_none() {
+        state.monitoring_inactive_since = Some(now);
+        changed = true;
+    }
+    changed
+}
+
+/// Reconcile the idle span around an explicit Pause/Disconnect. A short
+/// disabled interval is excluded from work time without being mistaken for a
+/// restorative break. The existing >=5 minute rule still applies to the full
+/// uninterrupted idle span, including any natural idle immediately before the
+/// explicit boundary.
+fn reconcile_explicit_inactive_gap(
+    state: &mut AppState,
+    idle_at: Option<i64>,
+    inactive_since: i64,
+    now: i64,
+) {
+    let break_start = idle_at
+        .filter(|idle_at| *idle_at <= inactive_since)
+        .unwrap_or(inactive_since);
+    let gap = bounded_elapsed_ms(break_start, now);
+    if gap >= RESTORATIVE_BREAK_MS {
+        if let Some(session) = state.current_session.as_mut() {
+            session.continuous_active_ms = 0;
+            session.last_break_duration_ms = Some(gap);
+            session.suppress_reminders_until_idle = true;
+        }
+    } else if let Some(idle_at) = idle_at.filter(|idle_at| *idle_at < inactive_since) {
+        // Only the natural idle portion before Pause remains part of the
+        // active-work model. Time after the explicit boundary is never added.
+        credit_active_interval(state, idle_at, inactive_since.min(now));
+    }
 }
 
 fn projected_segment_end(session: &SessionState, now: i64) -> Option<i64> {
@@ -1287,6 +1550,23 @@ fn normalize_loaded_state(state: &mut AppState) -> Result<bool, ()> {
     let intensity = state.intensity.clamp(1, 100);
     if state.intensity != intensity {
         state.intensity = intensity;
+        changed = true;
+    }
+
+    // Monitoring is opt-in. Contradictory or manually edited preferences are
+    // normalized toward the safer non-recording state.
+    if state.monitoring_enabled && (!state.monitoring_configured || state.claude_disconnected) {
+        state.monitoring_enabled = false;
+        changed = true;
+    }
+
+    if state
+        .monitoring_inactive_since
+        .is_some_and(|timestamp| !is_supported_timestamp(timestamp))
+    {
+        return Err(());
+    }
+    if state.current_session.is_none() && state.monitoring_inactive_since.take().is_some() {
         changed = true;
     }
 
@@ -2656,6 +2936,635 @@ mod tests {
         assert_eq!(mgr.save().unwrap(), SaveStatus::Unchanged);
     }
 
+    #[test]
+    fn pause_and_disconnect_invalidate_queued_notifications_even_after_resume() {
+        for disconnected in [false, true] {
+            let mgr = StateManager::with_data_dir(temp_dir());
+            assert!(mgr.activate_persistence());
+            mgr.set_monitoring_enabled_and_save(true).unwrap();
+            let old_generation = mgr.monitoring_generation();
+            assert!(mgr.dispatch_if_monitoring(old_generation, || {}));
+
+            if disconnected {
+                mgr.set_claude_disconnected_and_save(true).unwrap();
+            } else {
+                mgr.set_monitoring_enabled_and_save(false).unwrap();
+            }
+            assert!(!mgr.dispatch_if_monitoring(old_generation, || panic!("stale dispatch")));
+            mgr.set_monitoring_enabled_and_save(true).unwrap();
+            assert!(!mgr.dispatch_if_monitoring(old_generation, || panic!("revived dispatch")));
+            assert!(mgr.dispatch_if_monitoring(mgr.monitoring_generation(), || {}));
+        }
+    }
+
+    #[test]
+    fn pause_cannot_complete_inside_a_notification_submission() {
+        let mgr = Arc::new(StateManager::with_data_dir(temp_dir()));
+        assert!(mgr.activate_persistence());
+        mgr.set_monitoring_enabled_and_save(true).unwrap();
+        let generation = mgr.monitoring_generation();
+        let worker = mgr.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let dispatch = std::thread::spawn(move || {
+            worker.dispatch_if_monitoring(generation, || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        });
+        started_rx.recv().unwrap();
+        // Pause and delivery use this exact mutex. There is no gap between
+        // the permission check and submitting the notification to the OS.
+        assert!(mgr.state.try_lock().is_err());
+        release_tx.send(()).unwrap();
+        assert!(dispatch.join().unwrap());
+        mgr.set_monitoring_enabled_and_save(false).unwrap();
+        assert!(!mgr.dispatch_if_monitoring(generation, || panic!("late dispatch")));
+    }
+
+    #[test]
+    fn failed_pause_and_successful_history_clear_cancel_old_notification_tickets() {
+        let protected = StateManager::with_data_dir(temp_dir());
+        protected.state.lock().unwrap().monitoring_enabled = true;
+        let generation = protected.monitoring_generation();
+        assert_eq!(
+            protected.set_monitoring_enabled_and_save(false).unwrap(),
+            SaveStatus::Disabled
+        );
+        assert_ne!(generation, protected.monitoring_generation());
+        assert!(!protected.dispatch_if_monitoring(generation, || panic!("failed-pause dispatch")));
+
+        let mgr = StateManager::with_data_dir(temp_dir());
+        assert!(mgr.activate_persistence());
+        mgr.set_monitoring_enabled_and_save(true).unwrap();
+        let generation = mgr.monitoring_generation();
+        mgr.clear_activity_and_save().unwrap();
+        assert!(!mgr.dispatch_if_monitoring(generation, || panic!("deleted-history dispatch")));
+        assert!(mgr.dispatch_if_monitoring(mgr.monitoring_generation(), || {}));
+    }
+
+    #[test]
+    fn monitoring_preference_is_persisted_and_pause_keeps_onboarding_complete() {
+        let dir = temp_dir();
+        let mgr = StateManager::with_data_dir(dir.clone());
+        assert!(mgr.activate_persistence());
+        assert_eq!(
+            mgr.monitoring_preference(),
+            MonitoringPreference {
+                configured: false,
+                enabled: false,
+                disconnected: false,
+            }
+        );
+
+        assert_eq!(
+            mgr.set_monitoring_enabled_and_save(true).unwrap(),
+            SaveStatus::Saved
+        );
+        assert_eq!(
+            mgr.monitoring_preference(),
+            MonitoringPreference {
+                configured: true,
+                enabled: true,
+                disconnected: false,
+            }
+        );
+
+        assert_eq!(
+            mgr.set_monitoring_enabled_and_save(false).unwrap(),
+            SaveStatus::Saved
+        );
+        let reloaded = StateManager::with_data_dir(dir);
+        assert!(reloaded.activate_persistence());
+        assert_eq!(
+            reloaded.monitoring_preference(),
+            MonitoringPreference {
+                configured: true,
+                enabled: false,
+                disconnected: false,
+            }
+        );
+    }
+
+    #[test]
+    fn contradictory_monitoring_preferences_load_fail_closed() {
+        for (configured, disconnected) in [(false, false), (true, true)] {
+            let dir = temp_dir();
+            let state = AppState {
+                monitoring_configured: configured,
+                monitoring_enabled: true,
+                claude_disconnected: disconnected,
+                ..AppState::default()
+            };
+            fs::write(
+                dir.join(STATE_FILE_NAME),
+                serde_json::to_vec_pretty(&state).unwrap(),
+            )
+            .unwrap();
+
+            let mgr = StateManager::with_data_dir(dir);
+            assert!(mgr.activate_persistence());
+            let preference = mgr.monitoring_preference();
+            assert!(!preference.enabled);
+            assert_eq!(preference.configured, configured);
+            assert_eq!(preference.disconnected, disconnected);
+        }
+    }
+
+    #[test]
+    fn pausing_settles_active_time_and_late_stop_cannot_resume_it() {
+        let dir = temp_dir();
+        let mgr = StateManager::with_data_dir(dir);
+        assert!(mgr.activate_persistence());
+        assert_eq!(
+            mgr.set_monitoring_enabled_and_save(true).unwrap(),
+            SaveStatus::Saved
+        );
+        let submit = mgr
+            .record_event_when_enabled(
+                ActivityEventKind::UserPromptSubmit,
+                Some("source-a"),
+                Some("turn-a"),
+            )
+            .unwrap();
+        assert!(submit.accepted);
+
+        assert_eq!(
+            mgr.set_monitoring_enabled_and_save(false).unwrap(),
+            SaveStatus::Saved
+        );
+        let settled_active_ms = {
+            let state = mgr.state.lock().unwrap();
+            let session = state.current_session.as_ref().unwrap();
+            assert!(session.in_flight.is_empty());
+            assert!(session.active_segment_started_at.is_none());
+            session.active_ms
+        };
+
+        let late_stop = mgr.record_event_when_enabled(
+            ActivityEventKind::Stop,
+            Some("source-a"),
+            Some("turn-a"),
+        );
+        assert!(late_stop.is_none());
+        let state = mgr.state.lock().unwrap();
+        let session = state.current_session.as_ref().unwrap();
+        assert_eq!(session.active_ms, settled_active_ms);
+        assert!(session.in_flight.is_empty());
+        assert!(session.active_segment_started_at.is_none());
+    }
+
+    #[test]
+    fn pause_clears_a_recovered_turn_even_when_its_segment_start_is_missing() {
+        let dir = temp_dir();
+        let mgr = StateManager::with_data_dir(dir);
+        assert!(mgr.activate_persistence());
+        assert_eq!(
+            mgr.set_monitoring_enabled_and_save(true).unwrap(),
+            SaveStatus::Saved
+        );
+        {
+            let mut state = mgr.state.lock().unwrap();
+            state.current_session = Some(SessionState {
+                start_time: now_ms(),
+                in_flight: vec![InFlightTurn {
+                    source_id: Some("source-a".into()),
+                    turn_id: Some("turn-a".into()),
+                    started_at: now_ms(),
+                    ..InFlightTurn::default()
+                }],
+                active_segment_started_at: None,
+                ..SessionState::default()
+            });
+            mgr.mark_dirty();
+        }
+
+        assert_eq!(
+            mgr.set_monitoring_enabled_and_save(false).unwrap(),
+            SaveStatus::Saved
+        );
+        let state = mgr.state.lock().unwrap();
+        let session = state.current_session.as_ref().unwrap();
+        assert!(session.in_flight.is_empty());
+        assert!(session.active_segment_started_at.is_none());
+    }
+
+    #[test]
+    fn disconnect_is_durable_and_reconnect_does_not_resume_monitoring() {
+        let dir = temp_dir();
+        let mgr = StateManager::with_data_dir(dir.clone());
+        assert!(mgr.activate_persistence());
+        assert_eq!(
+            mgr.set_monitoring_enabled_and_save(true).unwrap(),
+            SaveStatus::Saved
+        );
+        let _ = mgr.record_event_when_enabled(
+            ActivityEventKind::UserPromptSubmit,
+            Some("source-a"),
+            Some("turn-a"),
+        );
+
+        assert_eq!(
+            mgr.set_claude_disconnected_and_save(true).unwrap(),
+            SaveStatus::Saved
+        );
+        assert_eq!(
+            mgr.monitoring_preference(),
+            MonitoringPreference {
+                configured: true,
+                enabled: false,
+                disconnected: true,
+            }
+        );
+        assert!(mgr
+            .record_event_when_enabled(ActivityEventKind::Stop, Some("source-a"), Some("turn-a"))
+            .is_none());
+
+        let reloaded = StateManager::with_data_dir(dir);
+        assert!(reloaded.activate_persistence());
+        assert_eq!(
+            reloaded.monitoring_preference(),
+            MonitoringPreference {
+                configured: true,
+                enabled: false,
+                disconnected: true,
+            }
+        );
+        assert_eq!(
+            reloaded.set_claude_disconnected_and_save(false).unwrap(),
+            SaveStatus::Saved
+        );
+        assert_eq!(
+            reloaded.monitoring_preference(),
+            MonitoringPreference {
+                configured: true,
+                enabled: false,
+                disconnected: false,
+            }
+        );
+    }
+
+    #[test]
+    fn explicit_inactive_gaps_are_excluded_and_keep_the_five_minute_rule() {
+        const START: i64 = 1_750_000_000_000;
+        const ACTIVE_MS: i64 = 10 * 60_000;
+
+        for disconnected in [false, true] {
+            for gap in [RESTORATIVE_BREAK_MS - 1, RESTORATIVE_BREAK_MS] {
+                let dir = temp_dir();
+                let mgr = StateManager::with_data_dir(dir.clone());
+                assert!(mgr.activate_persistence());
+                assert_eq!(
+                    mgr.set_monitoring_enabled_and_save_at(true, START).unwrap(),
+                    SaveStatus::Saved
+                );
+                assert!(
+                    mgr.record_event_at(
+                        ActivityEventKind::UserPromptSubmit,
+                        Some("source-a"),
+                        Some("turn-a"),
+                        START,
+                    )
+                    .accepted
+                );
+                {
+                    let mut state = mgr.state.lock().unwrap();
+                    state
+                        .extra
+                        .insert("future_boundary".into(), serde_json::json!("kept"));
+                    mgr.mark_dirty();
+                }
+
+                let boundary = START + ACTIVE_MS;
+                let save = if disconnected {
+                    mgr.set_claude_disconnected_and_save_at(true, boundary)
+                } else {
+                    mgr.set_monitoring_enabled_and_save_at(false, boundary)
+                };
+                assert_eq!(save.unwrap(), SaveStatus::Saved);
+                assert_eq!(
+                    mgr.state.lock().unwrap().monitoring_inactive_since,
+                    Some(boundary)
+                );
+
+                // The explicit boundary is persisted, not merely held by the
+                // current process, so a restart cannot reintroduce the gap.
+                drop(mgr);
+                let mgr = StateManager::with_data_dir(dir);
+                assert!(mgr.activate_persistence());
+                assert_eq!(
+                    mgr.state.lock().unwrap().monitoring_inactive_since,
+                    Some(boundary)
+                );
+                if disconnected {
+                    assert_eq!(
+                        mgr.set_claude_disconnected_and_save_at(false, boundary)
+                            .unwrap(),
+                        SaveStatus::Saved
+                    );
+                }
+                assert_eq!(
+                    mgr.set_monitoring_enabled_and_save_at(true, boundary)
+                        .unwrap(),
+                    SaveStatus::Saved
+                );
+
+                let resumed_at = boundary + gap;
+                assert!(
+                    mgr.record_event_at(
+                        ActivityEventKind::UserPromptSubmit,
+                        Some("source-a"),
+                        Some("turn-b"),
+                        resumed_at,
+                    )
+                    .accepted
+                );
+                let state = mgr.state.lock().unwrap();
+                let session = state.current_session.as_ref().unwrap();
+                assert_eq!(
+                    session.active_ms, ACTIVE_MS as u64,
+                    "explicitly disabled time must never be counted as work"
+                );
+                assert_eq!(state.monitoring_inactive_since, None);
+                assert_eq!(
+                    state.extra.get("future_boundary"),
+                    Some(&serde_json::json!("kept"))
+                );
+                if gap < RESTORATIVE_BREAK_MS {
+                    assert_eq!(session.continuous_active_ms, ACTIVE_MS as u64);
+                    assert_eq!(session.last_break_duration_ms, None);
+                    assert!(!session.suppress_reminders_until_idle);
+                } else {
+                    assert_eq!(session.continuous_active_ms, 0);
+                    assert_eq!(session.last_break_duration_ms, Some(gap));
+                    assert!(session.suppress_reminders_until_idle);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_monitoring_preference_save_rolls_back_before_retry() {
+        let dir = temp_dir();
+        let state_path = dir.join(STATE_FILE_NAME);
+        let parked_state = dir.join("state.json.parked-for-monitoring-test");
+        let mgr = StateManager::with_data_dir(dir.clone());
+        assert!(mgr.activate_persistence());
+        assert_eq!(mgr.save().unwrap(), SaveStatus::Saved);
+
+        fs::rename(&state_path, &parked_state).unwrap();
+        fs::create_dir(&state_path).unwrap();
+        assert!(mgr.set_monitoring_enabled_and_save(true).is_err());
+        assert_eq!(
+            mgr.monitoring_preference(),
+            MonitoringPreference {
+                configured: false,
+                enabled: false,
+                disconnected: false,
+            }
+        );
+
+        fs::remove_dir(&state_path).unwrap();
+        fs::rename(&parked_state, &state_path).unwrap();
+        assert_eq!(mgr.save().unwrap(), SaveStatus::Saved);
+        let saved: AppState =
+            serde_json::from_slice(&fs::read(dir.join(STATE_FILE_NAME)).unwrap()).unwrap();
+        assert!(!saved.monitoring_configured);
+        assert!(!saved.monitoring_enabled);
+    }
+
+    #[test]
+    fn failed_pause_save_stays_disabled_in_memory_and_retries_durably() {
+        const START: i64 = 1_750_000_000_000;
+        const PAUSED_AT: i64 = START + 10 * 60_000;
+
+        let dir = temp_dir();
+        let state_path = dir.join(STATE_FILE_NAME);
+        let parked_state = dir.join("state.json.parked-for-failed-pause-test");
+        let mgr = StateManager::with_data_dir(dir.clone());
+        assert!(mgr.activate_persistence());
+        assert_eq!(
+            mgr.set_monitoring_enabled_and_save_at(true, START).unwrap(),
+            SaveStatus::Saved
+        );
+        assert!(
+            mgr.record_event_at(
+                ActivityEventKind::UserPromptSubmit,
+                Some("source-a"),
+                Some("turn-a"),
+                START,
+            )
+            .accepted
+        );
+
+        fs::rename(&state_path, &parked_state).unwrap();
+        fs::create_dir(&state_path).unwrap();
+        assert!(mgr
+            .set_monitoring_enabled_and_save_at(false, PAUSED_AT)
+            .is_err());
+
+        // Consent withdrawal wins over disk availability. The active turn is
+        // settled once and no new event can enter while persistence retries.
+        assert!(!mgr.monitoring_preference().enabled);
+        assert!(mgr.dirty.load(Ordering::Acquire));
+        assert!(mgr
+            .record_event_when_enabled(
+                ActivityEventKind::UserPromptSubmit,
+                Some("source-a"),
+                Some("turn-b"),
+            )
+            .is_none());
+        {
+            let state = mgr.state.lock().unwrap();
+            let session = state.current_session.as_ref().unwrap();
+            assert!(session.in_flight.is_empty());
+            assert_eq!(session.active_ms, 10 * 60_000);
+            assert_eq!(state.monitoring_inactive_since, Some(PAUSED_AT));
+        }
+
+        fs::remove_dir(&state_path).unwrap();
+        fs::rename(&parked_state, &state_path).unwrap();
+        assert_eq!(mgr.save().unwrap(), SaveStatus::Saved);
+        let saved: AppState = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
+        assert!(!saved.monitoring_enabled);
+        assert_eq!(saved.monitoring_inactive_since, Some(PAUSED_AT));
+    }
+
+    #[test]
+    fn failed_disconnect_falls_back_to_pause_and_failed_reconnect_rolls_back() {
+        const START: i64 = 1_750_000_000_000;
+        const DISCONNECTED_AT: i64 = START + 10 * 60_000;
+
+        let dir = temp_dir();
+        let state_path = dir.join(STATE_FILE_NAME);
+        let parked_disconnect = dir.join("state.json.parked-for-failed-disconnect-test");
+        let parked_reconnect = dir.join("state.json.parked-for-failed-reconnect-test");
+        let mgr = StateManager::with_data_dir(dir.clone());
+        assert!(mgr.activate_persistence());
+        assert_eq!(
+            mgr.set_monitoring_enabled_and_save_at(true, START).unwrap(),
+            SaveStatus::Saved
+        );
+        assert!(
+            mgr.record_event_at(
+                ActivityEventKind::UserPromptSubmit,
+                Some("source-a"),
+                Some("turn-a"),
+                START,
+            )
+            .accepted
+        );
+
+        fs::rename(&state_path, &parked_disconnect).unwrap();
+        fs::create_dir(&state_path).unwrap();
+        assert!(mgr
+            .set_claude_disconnected_and_save_at(true, DISCONNECTED_AT)
+            .is_err());
+
+        let preference = mgr.monitoring_preference();
+        assert!(!preference.enabled);
+        assert!(
+            !preference.disconnected,
+            "hooks were not removed, so setup may remain Ready"
+        );
+        assert!(mgr.dirty.load(Ordering::Acquire));
+        assert!(mgr
+            .record_event_when_enabled(
+                ActivityEventKind::UserPromptSubmit,
+                Some("source-a"),
+                Some("turn-b"),
+            )
+            .is_none());
+        {
+            let state = mgr.state.lock().unwrap();
+            let session = state.current_session.as_ref().unwrap();
+            assert!(session.in_flight.is_empty());
+            assert_eq!(session.active_ms, 10 * 60_000);
+            assert_eq!(state.monitoring_inactive_since, Some(DISCONNECTED_AT));
+        }
+
+        fs::remove_dir(&state_path).unwrap();
+        fs::rename(&parked_disconnect, &state_path).unwrap();
+        assert_eq!(mgr.save().unwrap(), SaveStatus::Saved);
+        let saved: AppState = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert!(!saved.monitoring_enabled);
+        assert!(!saved.claude_disconnected);
+        assert_eq!(saved.monitoring_inactive_since, Some(DISCONNECTED_AT));
+
+        // Reconnect is the opposite safety direction: if clearing the durable
+        // disconnect cannot be saved, remain disconnected.
+        assert_eq!(
+            mgr.set_claude_disconnected_and_save_at(true, DISCONNECTED_AT)
+                .unwrap(),
+            SaveStatus::Saved
+        );
+        fs::rename(&state_path, &parked_reconnect).unwrap();
+        fs::create_dir(&state_path).unwrap();
+        assert!(mgr
+            .set_claude_disconnected_and_save_at(false, DISCONNECTED_AT)
+            .is_err());
+        assert!(mgr.monitoring_preference().disconnected);
+
+        fs::remove_dir(&state_path).unwrap();
+        fs::rename(&parked_reconnect, &state_path).unwrap();
+        assert_eq!(mgr.save().unwrap(), SaveStatus::Saved);
+        let saved: AppState = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
+        assert!(saved.claude_disconnected);
+        assert!(!saved.monitoring_enabled);
+    }
+
+    #[test]
+    fn protected_persistence_still_fails_closed_to_pause() {
+        const START: i64 = 1_750_000_000_000;
+        const BOUNDARY: i64 = START + 60_000;
+
+        for requested_disconnect in [false, true] {
+            let mgr = StateManager::with_data_dir(temp_dir());
+            {
+                let mut state = mgr.state.lock().unwrap();
+                state.monitoring_configured = true;
+                state.monitoring_enabled = true;
+            }
+            assert!(
+                mgr.record_event_at(
+                    ActivityEventKind::UserPromptSubmit,
+                    Some("source-a"),
+                    Some("turn-a"),
+                    START,
+                )
+                .accepted
+            );
+
+            let result = if requested_disconnect {
+                mgr.set_claude_disconnected_and_save_at(true, BOUNDARY)
+            } else {
+                mgr.set_monitoring_enabled_and_save_at(false, BOUNDARY)
+            };
+            assert_eq!(result.unwrap(), SaveStatus::Disabled);
+
+            let preference = mgr.monitoring_preference();
+            assert!(!preference.enabled);
+            assert!(
+                !preference.disconnected,
+                "an unpersisted Disconnect must be reported only as Pause"
+            );
+            assert!(mgr.dirty.load(Ordering::Acquire));
+            assert!(mgr
+                .record_event_when_enabled(
+                    ActivityEventKind::UserPromptSubmit,
+                    Some("source-a"),
+                    Some("turn-b"),
+                )
+                .is_none());
+            let state = mgr.state.lock().unwrap();
+            assert_eq!(state.monitoring_inactive_since, Some(BOUNDARY));
+            assert!(state.current_session.as_ref().unwrap().in_flight.is_empty());
+        }
+    }
+
+    #[test]
+    fn clearing_activity_preserves_preferences_and_future_fields() {
+        let dir = temp_dir();
+        let mgr = StateManager::with_data_dir(dir.clone());
+        assert!(mgr.activate_persistence());
+        assert_eq!(
+            mgr.set_monitoring_enabled_and_save(true).unwrap(),
+            SaveStatus::Saved
+        );
+        assert_eq!(mgr.set_intensity_and_save(73).unwrap(), SaveStatus::Saved);
+        mgr.record_interaction();
+        mgr.close_current_session();
+        {
+            let mut state = mgr.state.lock().unwrap();
+            state.monitoring_inactive_since = Some(now_ms());
+            state.extra.insert("future".into(), serde_json::json!(42));
+            state
+                .today
+                .extra
+                .insert("future_day".into(), serde_json::json!("kept"));
+            mgr.mark_dirty();
+        }
+        assert_eq!(mgr.save().unwrap(), SaveStatus::Saved);
+
+        assert_eq!(mgr.clear_activity_and_save().unwrap(), SaveStatus::Saved);
+        let state = mgr.state.lock().unwrap();
+        assert!(state.current_session.is_none());
+        assert!(state.history.is_empty());
+        assert!(state.last_session_summary.is_none());
+        assert_eq!(state.today.active_ms, 0);
+        assert_eq!(state.today.total_minutes, 0);
+        assert_eq!(state.today.sessions, 0);
+        assert_eq!(
+            state.today.extra.get("future_day"),
+            Some(&serde_json::json!("kept"))
+        );
+        assert_eq!(state.intensity, 73);
+        assert!(state.monitoring_configured);
+        assert!(state.monitoring_enabled);
+        assert_eq!(state.monitoring_inactive_since, None);
+        assert_eq!(state.extra.get("future"), Some(&serde_json::json!(42)));
+    }
+
     #[cfg(unix)]
     #[test]
     fn state_save_is_private_and_preserves_existing_permissions() {
@@ -2807,6 +3716,7 @@ mod tests {
             persistence_enabled: AtomicBool::new(loaded.persistence_enabled),
             dirty: AtomicBool::new(false),
             save_failure_reported: AtomicBool::new(false),
+            monitoring_generation: AtomicU64::new(0),
         };
 
         mgr.record_interaction();
@@ -3035,6 +3945,26 @@ mod tests {
 
         let mgr = StateManager::with_data_dir(dir);
         assert!(mgr.activate_persistence());
+        assert!(!mgr.dirty.load(Ordering::Acquire));
+        assert_eq!(mgr.save().unwrap(), SaveStatus::Unchanged);
+        assert_eq!(fs::read(state_path).unwrap(), original);
+    }
+
+    #[test]
+    fn current_schema_without_inactive_boundary_stays_compatible_and_clean() {
+        let dir = temp_dir();
+        let state_path = dir.join(STATE_FILE_NAME);
+        let mut value = serde_json::to_value(AppState::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("monitoring_inactive_since");
+        let original = serde_json::to_vec_pretty(&value).unwrap();
+        fs::write(&state_path, &original).unwrap();
+
+        let mgr = StateManager::with_data_dir(dir);
+        assert!(mgr.activate_persistence());
+        assert_eq!(mgr.state.lock().unwrap().monitoring_inactive_since, None);
         assert!(!mgr.dirty.load(Ordering::Acquire));
         assert_eq!(mgr.save().unwrap(), SaveStatus::Unchanged);
         assert_eq!(fs::read(state_path).unwrap(), original);

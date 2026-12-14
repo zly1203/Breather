@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -14,6 +15,7 @@ function makeFixture(t, settingsText, options = {}) {
   const sourceHook = path.join(root, "source-hook.sh");
   const settingsPath = path.join(homeDir, ".claude", "settings.json");
   const hookPath = path.join(homeDir, ".breather", "hook.sh");
+  const authTokenPath = path.join(homeDir, ".breather", "auth-token");
 
   fs.mkdirSync(homeDir, { recursive: true });
   fs.writeFileSync(sourceHook, "#!/bin/sh\nprintf 'new hook\\n'\n", { mode: 0o755 });
@@ -30,6 +32,7 @@ function makeFixture(t, settingsText, options = {}) {
     sourceHook,
     settingsPath,
     hookPath,
+    authTokenPath,
     create(overrides = {}) {
       return cliModule.createCli({
         homeDir,
@@ -130,7 +133,122 @@ test("init creates missing settings and installs one hook for send and Stop", (t
   assert.deepEqual(settings.hooks.Stop, [canonicalGroup(fixture.hookPath)]);
   assert.equal(fs.readFileSync(fixture.hookPath, "utf8"), "#!/bin/sh\nprintf 'new hook\\n'\n");
   assert.equal(fs.statSync(fixture.hookPath).mode & 0o777, 0o755);
+  assert.match(fs.readFileSync(fixture.authTokenPath, "utf8"), /^[0-9a-f]{64}\n$/);
+  assert.equal(fs.statSync(fixture.authTokenPath).mode & 0o7777, 0o600);
   assert.deepEqual(backupFiles(fixture.settingsPath), []);
+});
+
+test("init keeps one private authentication token and never prints it", (t) => {
+  const fixture = makeFixture(t);
+  const messages = [];
+  const firstSecret = Buffer.alloc(32, 0xa1);
+  const secondSecret = Buffer.alloc(32, 0xb2);
+
+  fixture.create({
+    log: (message) => messages.push(message),
+    randomBytes: () => firstSecret,
+  }).init();
+  const installed = fs.readFileSync(fixture.authTokenPath, "utf8");
+  assert.equal(installed, `${"a1".repeat(32)}\n`);
+  assert.equal(fs.statSync(fixture.authTokenPath).mode & 0o7777, 0o600);
+
+  fixture.create({
+    log: (message) => messages.push(message),
+    randomBytes: () => secondSecret,
+  }).init();
+  assert.equal(fs.readFileSync(fixture.authTokenPath, "utf8"), installed);
+  assert.doesNotMatch(messages.join("\n"), /a1a1a1|b2b2b2/);
+});
+
+test("init rejects unsafe authentication token files before changing hook settings", async (t) => {
+  for (const kind of ["symlink", "directory", "permissive", "invalid"]) {
+    await t.test(kind, (t) => {
+      const originalSettings = '{"theme":"kept"}\n';
+      const fixture = makeFixture(t, originalSettings);
+      fs.mkdirSync(path.dirname(fixture.authTokenPath), { recursive: true });
+      if (kind === "symlink") {
+        const target = path.join(fixture.root, "outside-token");
+        fs.writeFileSync(target, `${"c3".repeat(32)}\n`, { mode: 0o600 });
+        fs.symlinkSync(target, fixture.authTokenPath);
+      } else if (kind === "directory") {
+        fs.mkdirSync(fixture.authTokenPath);
+      } else {
+        fs.writeFileSync(
+          fixture.authTokenPath,
+          kind === "invalid" ? "not-a-token\n" : `${"c3".repeat(32)}\n`,
+          { mode: kind === "permissive" ? 0o644 : 0o600 }
+        );
+        fs.chmodSync(fixture.authTokenPath, kind === "permissive" ? 0o644 : 0o600);
+      }
+
+      assert.throws(() => fixture.create().init(), /authentication token/i);
+      assert.equal(fs.readFileSync(fixture.settingsPath, "utf8"), originalSettings);
+      assert.equal(fs.existsSync(fixture.hookPath), false);
+    });
+  }
+});
+
+test("status authenticates without exposing the token in user output", async (t) => {
+  const fixture = makeFixture(t);
+  const token = "d4".repeat(32);
+  fs.mkdirSync(path.dirname(fixture.authTokenPath), { recursive: true });
+  fs.writeFileSync(fixture.authTokenPath, `${token}\n`, { mode: 0o600 });
+  fs.chmodSync(fixture.authTokenPath, 0o600);
+  const messages = [];
+  const calls = [];
+  const sentAt = 1_700_000_000;
+  const nonceBytes = Buffer.from("00112233445566778899aabbccddeeff", "hex");
+  const nonce = nonceBytes.toString("hex");
+  const authBody = `{"v":1,"sent_at":${sentAt},"nonce":"${nonce}"}`;
+  const signature = crypto
+    .createHmac("sha256", Buffer.from(token, "hex"))
+    .update(Buffer.concat([
+      Buffer.from("breather-http-auth-v1\0GET\0/status\0", "utf8"),
+      Buffer.from(authBody, "utf8"),
+    ]))
+    .digest("hex");
+
+  await fixture.create({
+    log: (message) => messages.push(message),
+    now: () => sentAt * 1000 + 987,
+    randomBytes: () => nonceBytes,
+    fetch: async (url, options) => {
+      calls.push({ url, options });
+      return { ok: true, json: async () => ({ active: false }) };
+    },
+  }).status();
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://127.0.0.1:17422/status");
+  assert.deepEqual(calls[0].options, {
+    headers: {
+      "X-Breather-Auth-Version": "1",
+      "X-Breather-Sent-At": String(sentAt),
+      "X-Breather-Nonce": nonce,
+      "X-Breather-Signature": signature,
+    },
+  });
+  assert.match(messages.join("\n"), /App is running\. No active session/);
+  assert.doesNotMatch(messages.join("\n"), new RegExp(token));
+  assert.doesNotMatch(JSON.stringify(calls), new RegExp(token));
+  assert.doesNotMatch(JSON.stringify(calls), /X-Breather-Token/i);
+});
+
+test("status does not send an unauthenticated request when the token is unavailable", async (t) => {
+  const fixture = makeFixture(t);
+  const messages = [];
+  let called = false;
+
+  await fixture.create({
+    log: (message) => messages.push(message),
+    fetch: async () => {
+      called = true;
+      throw new Error("must not be called");
+    },
+  }).status();
+
+  assert.equal(called, false);
+  assert.match(messages.join("\n"), /App is not running/);
 });
 
 test("init rejects malformed settings before changing settings or the installed hook", async (t) => {
@@ -1258,7 +1376,13 @@ test("unknown existing hook content is never overwritten or deleted", async (t) 
 });
 
 test("every known legacy hook fingerprint upgrades safely", async (t) => {
-  for (const filename of ["hook.legacy.sh", "hook.legacy-p0.sh"]) {
+  for (const filename of [
+    "hook.legacy.sh",
+    "hook.legacy-p0.sh",
+    "hook.legacy-pre-auth.sh",
+    "hook.legacy-auth-v1.sh",
+    "hook.legacy-auth-v2.sh",
+  ]) {
     await t.test(filename, (t) => {
       const fixture = makeFixture(t, "{}\n");
       fs.mkdirSync(path.dirname(fixture.hookPath), { recursive: true });

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 const fs = require("node:fs");
+const crypto = require("node:crypto");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
@@ -295,8 +296,10 @@ function createCli(options = {}) {
   const outputError = options.error || console.error;
   const fetchStatus = options.fetch || globalThis.fetch;
   const now = options.now || Date.now;
+  const randomBytes = options.randomBytes || crypto.randomBytes;
   const breatherDir = options.breatherDir || path.join(homeDir, ".breather");
   const hookFile = options.hookFile || path.join(breatherDir, "hook.sh");
+  const authTokenFile = options.authTokenFile || path.join(breatherDir, "auth-token");
   const legacyHookFile = path.join(homeDir, ".vibe-break", "hook.sh");
   const recognizedHookPaths = [hookFile, legacyHookFile];
   const settingsFile = options.settingsFile || path.join(homeDir, ".claude", "settings.json");
@@ -775,7 +778,13 @@ function createCli(options = {}) {
 
   function knownHookContents(currentContents) {
     const known = [currentContents];
-    for (const filename of ["hook.legacy.sh", "hook.legacy-p0.sh"]) {
+    for (const filename of [
+      "hook.legacy.sh",
+      "hook.legacy-p0.sh",
+      "hook.legacy-pre-auth.sh",
+      "hook.legacy-auth-v1.sh",
+      "hook.legacy-auth-v2.sh",
+    ]) {
       try {
         known.push(fileSystem.readFileSync(path.join(__dirname, "..", "hook", filename)));
       } catch {}
@@ -899,6 +908,131 @@ function createCli(options = {}) {
         fileSystem.rmSync(temporaryPath, { force: true });
       } catch {}
       throw writeError;
+    }
+  }
+
+  function inspectAuthToken(allowMissing = false) {
+    let pathMetadata;
+    try {
+      pathMetadata = fileSystem.lstatSync(authTokenFile);
+    } catch (inspectError) {
+      if (allowMissing && inspectError && inspectError.code === "ENOENT") {
+        return { exists: false, token: null };
+      }
+      throw new BreatherCliError(
+        `Could not inspect the Breather authentication token: ${inspectError.message}.`,
+        { cause: inspectError }
+      );
+    }
+    if (pathMetadata.isSymbolicLink()) {
+      throw new BreatherCliError(
+        "The Breather authentication token is a symbolic link. Refusing to use it."
+      );
+    }
+    if (!pathMetadata.isFile()) {
+      throw new BreatherCliError(
+        "The Breather authentication token is not a regular file. Refusing to use it."
+      );
+    }
+
+    let descriptor;
+    try {
+      descriptor = fileSystem.openSync(
+        authTokenFile,
+        fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW
+      );
+      const metadata = fileSystem.fstatSync(descriptor);
+      if (
+        !metadata.isFile() ||
+        metadata.dev !== pathMetadata.dev ||
+        metadata.ino !== pathMetadata.ino
+      ) {
+        throw new BreatherCliError(
+          "The Breather authentication token changed while it was being opened."
+        );
+      }
+      if ((metadata.mode & 0o7777) !== 0o600) {
+        throw new BreatherCliError(
+          "The Breather authentication token must have private 0600 permissions."
+        );
+      }
+      if (typeof process.geteuid === "function" && metadata.uid !== process.geteuid()) {
+        throw new BreatherCliError(
+          "The Breather authentication token is not owned by the current user."
+        );
+      }
+      if (metadata.size !== 65) {
+        throw new BreatherCliError("The Breather authentication token has an invalid format.");
+      }
+      const raw = fileSystem.readFileSync(descriptor);
+      const encoded = Buffer.isBuffer(raw) ? raw.toString("ascii") : "";
+      if (!/^[0-9a-f]{64}\n$/.test(encoded)) {
+        throw new BreatherCliError("The Breather authentication token has an invalid format.");
+      }
+      return { exists: true, token: encoded.slice(0, -1) };
+    } catch (readError) {
+      if (readError instanceof BreatherCliError) throw readError;
+      throw new BreatherCliError(
+        `Could not read the Breather authentication token safely: ${readError.message}.`,
+        { cause: readError }
+      );
+    } finally {
+      if (descriptor !== undefined) {
+        try {
+          fileSystem.closeSync(descriptor);
+        } catch {}
+      }
+    }
+  }
+
+  function ensureAuthToken(directoryIdentity) {
+    assertBreatherDirectoryUnchanged(directoryIdentity);
+    const existing = inspectAuthToken(true);
+    if (existing.exists) return existing.token;
+
+    let secret;
+    try {
+      secret = randomBytes(32);
+    } catch (randomError) {
+      throw new BreatherCliError("Could not generate a secure Breather authentication token.", {
+        cause: randomError,
+      });
+    }
+    if (!Buffer.isBuffer(secret) || secret.length !== 32) {
+      throw new BreatherCliError("Could not generate a secure Breather authentication token.");
+    }
+    const encoded = secret.toString("hex");
+    let temporaryPath;
+    try {
+      temporaryPath = createStagedFile(authTokenFile, `${encoded}\n`, 0o600);
+      assertBreatherDirectoryUnchanged(directoryIdentity);
+      try {
+        fileSystem.linkSync(temporaryPath, authTokenFile);
+      } catch (linkError) {
+        if (linkError && linkError.code === "EEXIST") {
+          fileSystem.rmSync(temporaryPath, { force: true });
+          temporaryPath = undefined;
+          return inspectAuthToken().token;
+        }
+        throw linkError;
+      }
+      syncFile(authTokenFile);
+      syncDirectory(path.dirname(authTokenFile));
+      fileSystem.unlinkSync(temporaryPath);
+      temporaryPath = undefined;
+      syncDirectory(path.dirname(authTokenFile));
+      return encoded;
+    } catch (writeError) {
+      if (temporaryPath) {
+        try {
+          fileSystem.rmSync(temporaryPath, { force: true });
+        } catch {}
+      }
+      if (writeError instanceof BreatherCliError) throw writeError;
+      throw new BreatherCliError(
+        `Could not create the private Breather authentication token: ${writeError.message}.`,
+        { cause: writeError }
+      );
     }
   }
 
@@ -1102,6 +1236,7 @@ function createCli(options = {}) {
     }
 
     preflightHookOnly("init");
+    ensureAuthToken(directoryIdentity);
     installHook(hookContents, directoryIdentity);
     assertBreatherDirectoryUnchanged(directoryIdentity);
     log("  ✓ Installed hook to ~/.breather/hook.sh");
@@ -1135,6 +1270,7 @@ function createCli(options = {}) {
     if (directoryIdentity === null) {
       throw new BreatherCliError("The anchored Breather directory is missing.");
     }
+    ensureAuthToken(directoryIdentity);
     installHook(fileSystem.readFileSync(sourceHook), directoryIdentity);
   }
 
@@ -1142,6 +1278,7 @@ function createCli(options = {}) {
     const directoryIdentity = inspectBreatherDirectory(action === "init");
     if (directoryIdentity === null) return;
     assertBreatherDirectoryUnchanged(directoryIdentity);
+    if (action === "init") inspectAuthToken(true);
     const contents = fileSystem.readFileSync(sourceHook);
     const active = inspectKnownHookFile(hookFile, contents, true);
     const recoveries = inspectHookRecoveries(contents);
@@ -1159,7 +1296,38 @@ function createCli(options = {}) {
   async function status() {
     log("");
     try {
-      const response = await fetchStatus("http://127.0.0.1:17422/status");
+      const token = inspectAuthToken().token;
+      const sentAt = Math.floor(now() / 1000);
+      const nonceBytes = randomBytes(16);
+      if (!Buffer.isBuffer(nonceBytes) || nonceBytes.length !== 16) {
+        throw new BreatherCliError("Could not generate a secure status request nonce.");
+      }
+      const nonce = nonceBytes.toString("hex");
+      const authBody = `{"v":1,"sent_at":${sentAt},"nonce":"${nonce}"}`;
+      const signingKey = Buffer.from(token, "hex");
+      let signature;
+      try {
+        signature = crypto
+          .createHmac("sha256", signingKey)
+          .update(
+            Buffer.concat([
+              Buffer.from("breather-http-auth-v1\0GET\0/status\0", "utf8"),
+              Buffer.from(authBody, "utf8"),
+            ])
+          )
+          .digest("hex");
+      } finally {
+        signingKey.fill(0);
+      }
+      const response = await fetchStatus("http://127.0.0.1:17422/status", {
+        headers: {
+          "X-Breather-Auth-Version": "1",
+          "X-Breather-Sent-At": String(sentAt),
+          "X-Breather-Nonce": nonce,
+          "X-Breather-Signature": signature,
+        },
+      });
+      if (response.ok === false) throw new BreatherCliError("The app rejected the status request.");
       const data = await response.json();
       if (data.active === false) {
         log("  🟢 App is running. No active session.");
@@ -1260,7 +1428,7 @@ function createCli(options = {}) {
   }
 
   return {
-    paths: { homeDir, breatherDir, hookFile, settingsFile, sourceHook },
+    paths: { homeDir, breatherDir, hookFile, authTokenFile, settingsFile, sourceHook },
     init,
     initSettingsOnly,
     installHookOnly,

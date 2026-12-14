@@ -1,0 +1,52 @@
+# Changelog
+
+All notable user-facing changes are recorded here. Dates refer to publication,
+not development snapshots.
+
+## 0.2.0 - Unreleased
+
+### Added
+
+- Explicit first-use Start and automatic resume on later launches.
+- Visible monitoring and Claude Hook setup status with safe retry.
+- A matching soft paper-textured illustration for connection/storage issues.
+- A compact Help panel for durable Pause/Resume, launch-at-login, notification
+  testing, Claude repair/disconnect, private diagnostics export, and separate
+  local-history deletion.
+- Global active-time accounting across concurrent Claude projects.
+- Submit-based interaction density and atomic duplicate-reminder prevention.
+- Versioned, crash-resistant state and settings persistence.
+- Seven-day, size-bounded local technical diagnostics with explicit preview
+  and create-new export; reports are never uploaded automatically.
+- Release-candidate CI for universal macOS builds, signing, notarization,
+  checksums, and build-provenance attestation.
+- Privacy, security, support, and maintainer release documentation.
+
+### Changed
+
+- A single Monitoring label replaces On/Active. The slider reads Remind me /
+  Less often / More often; adjustment feedback is brief, with no permanent Saved
+  label. Session labels clarify statistic scope.
+- Failed pauses lead with the outcome and action: paused now, keep Breather open
+  because reopening may resume monitoring. General history issues are not
+  mistaken for a lost pause. Help labels shared persistence as Local storage.
+- Transient refresh failures retain the last successful readings; older reads
+  cannot overwrite a newer pause state.
+- Help has a larger click target and readable, wrapping feedback.
+- Maintainer CI uses Node 24; the fallback developer CLI requires Node 22+.
+- Claude integration now uses one UserPromptSubmit and one Stop hook.
+- Five minutes of complete inactivity restores continuous fatigue while thirty
+  minutes closes the work block in history.
+
+### Fixed
+
+- Pause and Disconnect invalidate queued fatigue and summary notifications,
+  including a quick Pause/Resume and a failed preference save. History deletion
+  cancels reminders queued from the deleted activity. Notifications already
+  submitted to macOS may still be displayed by the operating system.
+
+### Security
+
+- Hook payloads exclude prompts, responses, paths, and transcripts.
+- Local request authentication and allowlisted diagnostics protect activity
+  signals and support reports.

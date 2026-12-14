@@ -1,17 +1,20 @@
+use crate::hook_install::{self, AuthToken};
 use crate::messages::get_reminder;
 use crate::rules::{character_state, claim_fatigue_reminder};
 use crate::state::{ActivityEventKind, EventOutcome, SaveError, SaveStatus, StateManager};
 use axum::{
-    extract::State as AxumState,
-    http::StatusCode,
+    body::Bytes,
+    extract::{DefaultBodyLimit, State as AxumState},
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 #[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::NotificationExt;
@@ -20,6 +23,117 @@ pub struct ServerState {
     pub state_mgr: Arc<StateManager>,
     pub monitoring_enabled: Arc<AtomicBool>,
     pub app_handle: AppHandle,
+}
+
+const SIGNATURE_HEADER_NAME: &str = "x-breather-signature";
+const AUTH_VERSION_HEADER_NAME: &str = "x-breather-auth-version";
+const SENT_AT_HEADER_NAME: &str = "x-breather-sent-at";
+const NONCE_HEADER_NAME: &str = "x-breather-nonce";
+const AUTH_PROTOCOL_DOMAIN: &[u8] = b"breather-http-auth-v1";
+const EVENT_PAYLOAD_VERSION: u8 = 2;
+const STATUS_AUTH_VERSION: u8 = 1;
+const AUTH_MAX_AGE_SECONDS: i64 = 30;
+const AUTH_MAX_FUTURE_SECONDS: i64 = 5;
+const NONCE_CACHE_CAPACITY: usize = 4_096;
+const MAX_EVENT_BODY_BYTES: usize = 4 * 1_024;
+
+struct RequestAuthenticator {
+    token: AuthToken,
+    nonces: Mutex<NonceCache>,
+}
+
+impl RequestAuthenticator {
+    fn new(token: AuthToken) -> Self {
+        Self {
+            token,
+            nonces: Mutex::new(NonceCache::default()),
+        }
+    }
+
+    fn verifies_signature(
+        &self,
+        headers: &HeaderMap,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> bool {
+        let Some(signature) = single_header(headers, SIGNATURE_HEADER_NAME) else {
+            return false;
+        };
+        let message = authenticated_request_message(method, path, body);
+        self.token.verify_hmac_sha256(&message, signature)
+    }
+
+    fn consume_fresh_nonce(&self, sent_at: i64, nonce: &str, now: i64) -> bool {
+        if !is_lower_hex(nonce, 32)
+            || sent_at < now.saturating_sub(AUTH_MAX_AGE_SECONDS)
+            || sent_at > now.saturating_add(AUTH_MAX_FUTURE_SECONDS)
+        {
+            return false;
+        }
+        self.nonces
+            .lock()
+            .is_ok_and(|mut cache| cache.consume(nonce, now))
+    }
+}
+
+#[derive(Default)]
+struct NonceCache {
+    ordered: VecDeque<(String, i64)>,
+    present: HashSet<String>,
+}
+
+impl NonceCache {
+    fn consume(&mut self, nonce: &str, now: i64) -> bool {
+        while self
+            .ordered
+            .front()
+            .is_some_and(|(_, expires_at)| *expires_at < now)
+        {
+            if let Some((expired, _)) = self.ordered.pop_front() {
+                self.present.remove(&expired);
+            }
+        }
+        if self.present.contains(nonce) || self.ordered.len() >= NONCE_CACHE_CAPACITY {
+            return false;
+        }
+        let expires_at = now
+            .saturating_add(AUTH_MAX_AGE_SECONDS)
+            .saturating_add(AUTH_MAX_FUTURE_SECONDS);
+        let nonce = nonce.to_owned();
+        self.present.insert(nonce.clone());
+        self.ordered.push_back((nonce, expires_at));
+        true
+    }
+}
+
+fn authenticated_request_message(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
+    let mut message =
+        Vec::with_capacity(AUTH_PROTOCOL_DOMAIN.len() + method.len() + path.len() + body.len() + 3);
+    message.extend_from_slice(AUTH_PROTOCOL_DOMAIN);
+    message.push(0);
+    message.extend_from_slice(method.as_bytes());
+    message.push(0);
+    message.extend_from_slice(path.as_bytes());
+    message.push(0);
+    message.extend_from_slice(body);
+    message
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()
+}
+
+fn is_lower_hex(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +196,20 @@ pub async fn start_server(
         }
     };
 
+    let auth_token = match hook_install::load_or_create_auth_token() {
+        Ok(token) => token,
+        Err(error) => {
+            log::error!("Cannot secure the local Breather server: {error}");
+            send_notification(
+                &app_handle,
+                "Breather setup needs attention",
+                "Breather could not secure its local Claude connection. Repair the Breather data folder, then reopen the app.",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            app_handle.exit(1);
+            return;
+        }
+    };
     log::info!("Breather server listening on 127.0.0.1:17422");
 
     let server_state = Arc::new(ServerState {
@@ -89,9 +217,12 @@ pub async fn start_server(
         monitoring_enabled,
         app_handle,
     });
+    let authenticator = Arc::new(RequestAuthenticator::new(auth_token));
     let app = Router::new()
         .route("/event", post(handle_event))
         .route("/status", get(handle_status))
+        .layer(DefaultBodyLimit::max(MAX_EVENT_BODY_BYTES))
+        .layer(Extension(authenticator))
         .with_state(server_state);
 
     axum::serve(listener, app).await.ok();
@@ -104,14 +235,17 @@ struct HookEventPayload {
     event: ActivityEventKind,
     source_id: Option<String>,
     turn_id: Option<String>,
+    sent_at: i64,
+    nonce: String,
 }
 
 impl HookEventPayload {
     fn is_valid(&self) -> bool {
-        self.v == 1
+        self.v == EVENT_PAYLOAD_VERSION
             && self.source_id.as_deref().is_none_or(is_opaque_id)
             && self.turn_id.as_deref().is_none_or(is_opaque_id)
             && (self.turn_id.is_none() || self.source_id.is_some())
+            && is_lower_hex(&self.nonce, 32)
     }
 }
 
@@ -133,31 +267,79 @@ fn record_event_if_enabled(
     if !body.is_valid() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    Ok(Some(state_mgr.record_event(
+    Ok(state_mgr.record_event_when_enabled(
         body.event,
         body.source_id.as_deref(),
         body.turn_id.as_deref(),
-    )))
+    ))
+}
+
+fn authenticate_event_request_at(
+    authenticator: &RequestAuthenticator,
+    headers: &HeaderMap,
+    raw_body: &[u8],
+    now: i64,
+) -> Result<HookEventPayload, StatusCode> {
+    if raw_body.len() > MAX_EVENT_BODY_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    if !authenticator.verifies_signature(headers, "POST", "/event", raw_body) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let body: HookEventPayload =
+        serde_json::from_slice(raw_body).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if !body.is_valid() || !authenticator.consume_fresh_nonce(body.sent_at, &body.nonce, now) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(body)
+}
+
+fn process_event_at(
+    state_mgr: &StateManager,
+    monitoring_enabled: &AtomicBool,
+    authenticator: &RequestAuthenticator,
+    headers: &HeaderMap,
+    raw_body: &[u8],
+    now: i64,
+) -> Result<Option<EventOutcome>, StatusCode> {
+    let body = authenticate_event_request_at(authenticator, headers, raw_body, now)?;
+    record_event_if_enabled(state_mgr, monitoring_enabled, &body)
+}
+
+fn current_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
 }
 
 /// POST /event: called by the two privacy-minimized Claude lifecycle hooks.
 async fn handle_event(
     AxumState(server): AxumState<Arc<ServerState>>,
-    Json(body): Json<HookEventPayload>,
+    Extension(authenticator): Extension<Arc<RequestAuthenticator>>,
+    headers: HeaderMap,
+    raw_body: Bytes,
 ) -> StatusCode {
-    let outcome =
-        match record_event_if_enabled(&server.state_mgr, &server.monitoring_enabled, &body) {
-            Ok(Some(outcome)) => outcome,
-            Ok(None) => return StatusCode::OK,
-            Err(status) => return status,
-        };
+    let generation = server.state_mgr.monitoring_generation();
+    let outcome = match process_event_at(
+        &server.state_mgr,
+        &server.monitoring_enabled,
+        &authenticator,
+        &headers,
+        &raw_body,
+        current_unix_seconds(),
+    ) {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return StatusCode::OK,
+        Err(status) => return status,
+    };
 
     // Claiming and writing the cooldown happen under the same state lock.
     // If several Claude windows finish together, at most one receives the
     // notification ticket.
     let reminder = outcome
         .should_check_fatigue
-        .then(|| claim_fatigue_reminder(&server.state_mgr))
+        .then(|| claim_fatigue_reminder(&server.state_mgr, generation))
         .flatten();
 
     let save_result = save_state_or_notify(&server.state_mgr, &server.app_handle);
@@ -172,7 +354,13 @@ async fn handle_event(
         // event hit a temporary disk error. The state stays dirty and the
         // hook still receives 500 so the save problem remains visible.
         let message = get_reminder(&trigger.severity, &trigger.reason);
-        send_notification(&server.app_handle, "Breather", message);
+        send_monitoring_notification(
+            &server.app_handle,
+            &server.state_mgr,
+            generation,
+            "Breather",
+            message,
+        );
     }
 
     if save_result.is_err() {
@@ -229,17 +417,59 @@ fn report_save_result(
     }
 }
 
+fn status_auth_body(version: u8, sent_at: i64, nonce: &str) -> String {
+    format!(r#"{{"v":{version},"sent_at":{sent_at},"nonce":"{nonce}"}}"#)
+}
+
+fn verify_status_request_at(
+    authenticator: &RequestAuthenticator,
+    headers: &HeaderMap,
+    now: i64,
+) -> bool {
+    let Some(version) = single_header(headers, AUTH_VERSION_HEADER_NAME) else {
+        return false;
+    };
+    if version != STATUS_AUTH_VERSION.to_string() {
+        return false;
+    }
+    let Some(sent_at) = single_header(headers, SENT_AT_HEADER_NAME) else {
+        return false;
+    };
+    if sent_at.is_empty() || !sent_at.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(sent_at) = sent_at.parse::<i64>() else {
+        return false;
+    };
+    let Some(nonce) = single_header(headers, NONCE_HEADER_NAME) else {
+        return false;
+    };
+    if !is_lower_hex(nonce, 32) {
+        return false;
+    }
+    let body = status_auth_body(STATUS_AUTH_VERSION, sent_at, nonce);
+    authenticator.verifies_signature(headers, "GET", "/status", body.as_bytes())
+        && authenticator.consume_fresh_nonce(sent_at, nonce, now)
+}
+
 /// GET /status: returns current session stats as JSON.
-async fn handle_status(AxumState(server): AxumState<Arc<ServerState>>) -> Json<Value> {
+async fn handle_status(
+    AxumState(server): AxumState<Arc<ServerState>>,
+    Extension(authenticator): Extension<Arc<RequestAuthenticator>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if !verify_status_request_at(&authenticator, &headers, current_unix_seconds()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let character = character_state(&server.state_mgr);
-    match server.state_mgr.get_stats() {
+    Ok(match server.state_mgr.get_stats() {
         Some(stats) => {
             let mut v = json!(stats);
             v["character"] = json!(character);
             Json(v)
         }
         None => Json(json!({"active": false, "character": character})),
-    }
+    })
 }
 
 /// Send a notification. On macOS we route through `mac-notification-sys`
@@ -250,11 +480,38 @@ pub fn send_notification(app: &AppHandle, title: &str, body: &str) {
     let title = title.to_string();
     let body = body.to_string();
 
-    #[cfg(target_os = "macos")]
     std::thread::spawn(move || {
+        send_notification_now(&app, &title, &body);
+    });
+}
+
+/// Fatigue reminders and summaries must recheck consent inside the worker,
+/// immediately before submitting to macOS. Setup and test notices are separate.
+pub fn send_monitoring_notification(
+    app: &AppHandle,
+    state_mgr: &Arc<StateManager>,
+    generation: u64,
+    title: &str,
+    body: &str,
+) {
+    let app = app.clone();
+    let state_mgr = state_mgr.clone();
+    let title = title.to_owned();
+    let body = body.to_owned();
+    std::thread::spawn(move || {
+        state_mgr.dispatch_if_monitoring(generation, || {
+            send_notification_now(&app, &title, &body);
+        });
+    });
+}
+
+fn send_notification_now(app: &AppHandle, title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
         let result = mac_notification_sys::Notification::default()
-            .title(&title)
-            .message(&body)
+            .title(title)
+            .message(body)
+            .wait_for_click(false)
             .send();
         match result {
             Ok(mac_notification_sys::NotificationResponse::Click) => {
@@ -270,17 +527,11 @@ pub fn send_notification(app: &AppHandle, title: &str, body: &str) {
             Ok(_) => log::info!("notification dismissed: {}", title),
             Err(e) => log::error!("notification failed: {}: {}", title, e),
         }
-    });
+    }
 
     #[cfg(not(target_os = "macos"))]
     {
-        match app
-            .notification()
-            .builder()
-            .title(&title)
-            .body(&body)
-            .show()
-        {
+        match app.notification().builder().title(title).body(body).show() {
             Ok(_) => log::info!("notification dispatched: {}", title),
             Err(e) => log::error!("notification failed: {}: {}", title, e),
         }
@@ -318,6 +569,61 @@ pub fn format_duration(minutes: u32) -> String {
 mod tests {
     use super::*;
 
+    fn test_auth_token() -> crate::hook_install::AuthToken {
+        let directory = std::env::temp_dir().join(format!(
+            "breather-server-auth-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let token_path = directory.join(crate::hook_install::AUTH_TOKEN_FILE_NAME);
+        let (token, _) = crate::hook_install::load_or_create_auth_token_at(&token_path).unwrap();
+        token
+    }
+
+    fn signature_headers(
+        token: &crate::hook_install::AuthToken,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        let message = authenticated_request_message(method, path, body);
+        headers.insert(
+            SIGNATURE_HEADER_NAME,
+            token.sign_hmac_hex_for_test(&message).parse().unwrap(),
+        );
+        headers
+    }
+
+    fn event_body(sent_at: i64, nonce: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "v": 2,
+            "event": "UserPromptSubmit",
+            "source_id": "0123456789abcdef0123456789abcdef",
+            "turn_id": "abcdef0123456789abcdef0123456789",
+            "sent_at": sent_at,
+            "nonce": nonce,
+        }))
+        .unwrap()
+    }
+
+    fn status_headers(
+        token: &crate::hook_install::AuthToken,
+        sent_at: i64,
+        nonce: &str,
+    ) -> HeaderMap {
+        let body = status_auth_body(STATUS_AUTH_VERSION, sent_at, nonce);
+        let mut headers = signature_headers(token, "GET", "/status", body.as_bytes());
+        headers.insert(
+            AUTH_VERSION_HEADER_NAME,
+            STATUS_AUTH_VERSION.to_string().parse().unwrap(),
+        );
+        headers.insert(SENT_AT_HEADER_NAME, sent_at.to_string().parse().unwrap());
+        headers.insert(NONCE_HEADER_NAME, nonce.parse().unwrap());
+        headers
+    }
+
     #[test]
     fn format_duration_cases() {
         assert_eq!(format_duration(0), "<1m");
@@ -340,37 +646,45 @@ mod tests {
     #[test]
     fn hook_payload_accepts_only_the_minimal_opaque_schema() {
         let valid: HookEventPayload = serde_json::from_value(json!({
-            "v": 1,
+            "v": 2,
             "event": "UserPromptSubmit",
             "source_id": "0123456789abcdef0123456789abcdef",
-            "turn_id": "abcdef0123456789abcdef0123456789"
+            "turn_id": "abcdef0123456789abcdef0123456789",
+            "sent_at": 1_700_000_000,
+            "nonce": "00112233445566778899aabbccddeeff"
         }))
         .unwrap();
         assert!(valid.is_valid());
 
         let missing_optional_ids: HookEventPayload = serde_json::from_value(json!({
-            "v": 1,
+            "v": 2,
             "event": "Stop",
             "source_id": null,
-            "turn_id": null
+            "turn_id": null,
+            "sent_at": 1_700_000_000,
+            "nonce": "00112233445566778899aabbccddeeff"
         }))
         .unwrap();
         assert!(missing_optional_ids.is_valid());
 
         let raw_identifier: HookEventPayload = serde_json::from_value(json!({
-            "v": 1,
+            "v": 2,
             "event": "Stop",
             "source_id": "raw-claude-session-id",
-            "turn_id": null
+            "turn_id": null,
+            "sent_at": 1_700_000_000,
+            "nonce": "00112233445566778899aabbccddeeff"
         }))
         .unwrap();
         assert!(!raw_identifier.is_valid());
 
         assert!(serde_json::from_value::<HookEventPayload>(json!({
-            "v": 1,
+            "v": 2,
             "event": "Stop",
             "source_id": null,
             "turn_id": null,
+            "sent_at": 1_700_000_000,
+            "nonce": "00112233445566778899aabbccddeeff",
             "prompt": "must never reach the app"
         }))
         .is_err());
@@ -381,15 +695,237 @@ mod tests {
         let state_mgr = StateManager::with_data_dir(std::path::PathBuf::from("unused-test-dir"));
         let monitoring_enabled = AtomicBool::new(false);
         let body = HookEventPayload {
-            v: 1,
+            v: 2,
             event: ActivityEventKind::UserPromptSubmit,
             source_id: Some("0123456789abcdef0123456789abcdef".into()),
             turn_id: Some("abcdef0123456789abcdef0123456789".into()),
+            sent_at: 1_700_000_000,
+            nonce: "00112233445566778899aabbccddeeff".into(),
         };
 
         let outcome = record_event_if_enabled(&state_mgr, &monitoring_enabled, &body).unwrap();
 
         assert!(outcome.is_none());
         assert!(state_mgr.state.lock().unwrap().current_session.is_none());
+    }
+
+    #[test]
+    fn durable_monitoring_gate_wins_over_a_stale_atomic_flag() {
+        let state_mgr = StateManager::with_data_dir(std::path::PathBuf::from("unused-test-dir"));
+        let monitoring_enabled = AtomicBool::new(true);
+        let body = HookEventPayload {
+            v: 2,
+            event: ActivityEventKind::UserPromptSubmit,
+            source_id: Some("0123456789abcdef0123456789abcdef".into()),
+            turn_id: Some("abcdef0123456789abcdef0123456789".into()),
+            sent_at: 1_700_000_000,
+            nonce: "00112233445566778899aabbccddeeff".into(),
+        };
+
+        // The fast atomic gate can be stale during a concurrent Pause. The
+        // state-backed gate is checked under the mutation mutex and must win.
+        let outcome = record_event_if_enabled(&state_mgr, &monitoring_enabled, &body).unwrap();
+        assert!(outcome.is_none());
+
+        state_mgr.state.lock().unwrap().monitoring_enabled = true;
+        let outcome = record_event_if_enabled(&state_mgr, &monitoring_enabled, &body)
+            .unwrap()
+            .unwrap();
+        assert!(outcome.accepted);
+    }
+
+    #[test]
+    fn signed_events_reject_tampering_time_errors_bad_fields_and_replay_without_extra_state() {
+        let now = 1_700_000_000;
+        let token = test_auth_token();
+        let authenticator = RequestAuthenticator::new(token.clone());
+        let state_mgr = StateManager::with_data_dir(std::path::PathBuf::from("unused-test-dir"));
+        state_mgr.state.lock().unwrap().monitoring_enabled = true;
+        let monitoring_enabled = AtomicBool::new(true);
+
+        let bounded_authenticator = RequestAuthenticator::new(token.clone());
+        let bounded_body = event_body(now, "00000000000000000000000000000000");
+        let mut oversized_body = bounded_body.clone();
+        oversized_body.extend(std::iter::repeat_n(
+            b' ',
+            MAX_EVENT_BODY_BYTES + 1 - oversized_body.len(),
+        ));
+        let oversized_headers = signature_headers(&token, "POST", "/event", &oversized_body);
+        assert!(matches!(
+            authenticate_event_request_at(
+                &bounded_authenticator,
+                &oversized_headers,
+                &oversized_body,
+                now,
+            ),
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        ));
+        let bounded_headers = signature_headers(&token, "POST", "/event", &bounded_body);
+        assert!(authenticate_event_request_at(
+            &bounded_authenticator,
+            &bounded_headers,
+            &bounded_body,
+            now,
+        )
+        .is_ok());
+
+        let signed = event_body(now, "00000000000000000000000000000001");
+        let headers = signature_headers(&token, "POST", "/event", &signed);
+        let tampered = String::from_utf8(signed)
+            .unwrap()
+            .replace("UserPromptSubmit", "Stop")
+            .into_bytes();
+        assert!(matches!(
+            process_event_at(
+                &state_mgr,
+                &monitoring_enabled,
+                &authenticator,
+                &headers,
+                &tampered,
+                now,
+            ),
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+
+        for (sent_at, nonce) in [
+            (
+                now - AUTH_MAX_AGE_SECONDS - 1,
+                "00000000000000000000000000000002",
+            ),
+            (
+                now + AUTH_MAX_FUTURE_SECONDS + 1,
+                "00000000000000000000000000000003",
+            ),
+        ] {
+            let body = event_body(sent_at, nonce);
+            let headers = signature_headers(&token, "POST", "/event", &body);
+            assert!(matches!(
+                process_event_at(
+                    &state_mgr,
+                    &monitoring_enabled,
+                    &authenticator,
+                    &headers,
+                    &body,
+                    now,
+                ),
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+        }
+
+        for body in [
+            event_body(now, "ABCDEFABCDEFABCDEFABCDEFABCDEFAB"),
+            serde_json::to_vec(&json!({
+                "v": 2,
+                "event": "Stop",
+                "source_id": null,
+                "turn_id": null,
+                "sent_at": now,
+                "nonce": "00000000000000000000000000000004",
+                "unexpected": true
+            }))
+            .unwrap(),
+        ] {
+            let headers = signature_headers(&token, "POST", "/event", &body);
+            assert!(matches!(
+                process_event_at(
+                    &state_mgr,
+                    &monitoring_enabled,
+                    &authenticator,
+                    &headers,
+                    &body,
+                    now,
+                ),
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+        }
+        assert!(state_mgr.state.lock().unwrap().current_session.is_none());
+
+        let body = event_body(now, "00000000000000000000000000000005");
+        let headers = signature_headers(&token, "POST", "/event", &body);
+        assert!(process_event_at(
+            &state_mgr,
+            &monitoring_enabled,
+            &authenticator,
+            &headers,
+            &body,
+            now,
+        )
+        .unwrap()
+        .is_some());
+        assert!(matches!(
+            process_event_at(
+                &state_mgr,
+                &monitoring_enabled,
+                &authenticator,
+                &headers,
+                &body,
+                now,
+            ),
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+        assert_eq!(
+            state_mgr
+                .state
+                .lock()
+                .unwrap()
+                .current_session
+                .as_ref()
+                .unwrap()
+                .interaction_count,
+            1
+        );
+    }
+
+    #[test]
+    fn concurrent_replay_consumes_a_nonce_exactly_once() {
+        let now = 1_700_000_000;
+        let token = test_auth_token();
+        let authenticator = Arc::new(RequestAuthenticator::new(token.clone()));
+        let body = Arc::new(event_body(now, "00000000000000000000000000000006"));
+        let headers = Arc::new(signature_headers(&token, "POST", "/event", &body));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let authenticator = authenticator.clone();
+            let body = body.clone();
+            let headers = headers.clone();
+            let barrier = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                authenticate_event_request_at(&authenticator, &headers, &body, now).is_ok()
+            }));
+        }
+        assert_eq!(
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .filter(|accepted| *accepted)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn status_uses_versioned_short_lived_hmac_and_one_time_nonce() {
+        let now = 1_700_000_000;
+        let token = test_auth_token();
+        let authenticator = RequestAuthenticator::new(token.clone());
+        let headers = status_headers(&token, now, "00000000000000000000000000000007");
+        assert!(verify_status_request_at(&authenticator, &headers, now));
+        assert!(!verify_status_request_at(&authenticator, &headers, now));
+
+        let expired = status_headers(
+            &token,
+            now - AUTH_MAX_AGE_SECONDS - 1,
+            "00000000000000000000000000000008",
+        );
+        assert!(!verify_status_request_at(&authenticator, &expired, now));
+
+        let mut duplicate = status_headers(&token, now, "00000000000000000000000000000009");
+        duplicate.append(
+            NONCE_HEADER_NAME,
+            "00000000000000000000000000000009".parse().unwrap(),
+        );
+        assert!(!verify_status_request_at(&authenticator, &duplicate, now));
     }
 }

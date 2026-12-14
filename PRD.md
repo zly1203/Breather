@@ -20,23 +20,20 @@ emptiness. You look up and hours have passed.
 
 | Source | Finding |
 |---|---|
-| HBR / BCG 2026 (n=1488) | 14% of AI users report "AI brain fry." Decision fatigue +33%, serious errors +39%. |
+| BCG 2026 (n=1488) | 14% of AI users in a US-worker survey reported "AI brain fry"; not a measurement of Breather's efficacy. |
 | K. Anders Ericsson | Even world-class experts cap high-effort cognitive work at 3 to 5 hours per day. |
-| METR 2025 | Developers feel 20% faster with AI, but are measurably 19% slower. |
-| Kleitman's ultradian rhythm | The brain runs on roughly 90-minute cycles. |
+| METR 2025 / 2026 | The early-2025 study found slower completion in its specific sample. The 2026 follow-up warns that current estimates are unreliable. |
+| Ultradian-rhythm hypothesis | Inspired the 90-minute curve; not a universal calibrated work limit. |
+
+See [the current evidence review](CONTEXT.md#december-2026-reassessment) for
+sources, changes in the competitive landscape, and measurement limitations.
 
 ### Why existing tools fall short
 
-There are plenty of break-reminder tools (Stretchly, pomo, CodeFit,
-and so on), but they have three gaps:
-
-1. **They don't understand the rhythm of AI coding.** They're
-   general-purpose timers.
-2. **They don't perceive interaction density.** They can't tell
-   whether you're in a flow of rapid-fire prompts or just asking
-   a question now and then.
-3. **They feel cold.** A ticking countdown has no warmth. Nobody
-   listens to an alarm that way.
+General-purpose reminders, AI-aware alternatives, and Claude's own wellbeing
+controls now exist. Breather must earn continued use through sensible timing,
+clear controls, and a warm, compact interface without reading conversations.
+These are product hypotheses; competitor absence is no longer the rationale.
 
 ---
 
@@ -44,13 +41,11 @@ and so on), but they have three gaps:
 
 ### Cognitive-science foundation
 
-Our design is built on a specific understanding of AI-coding
-fatigue. It's the product of several neural mechanisms acting at
-once: dopamine depletion, variable-ratio reinforcement, extended
-flow, glutamate accumulation, DMN suppression, and missing stop
-signals. These mechanisms are the foundation of our product
-thinking; they don't map one-to-one to features. The full reasoning
-is in [CONTEXT.md](CONTEXT.md).
+Related research on sustained effort, reinforcement, and stopping points
+informs the design. The five-dimension score is a reminder heuristic, not a
+validated measurement of brain fatigue. Its original constants and message
+pools remain intact while real-world usefulness is evaluated. The historical
+reasoning and its limitations are in [CONTEXT.md](CONTEXT.md).
 
 ### What Breather is
 
@@ -104,8 +99,9 @@ Claude Code hooks.
 
 - A small menubar icon; click to open the status window.
 - No Dock icon. Stays out of the way.
-- Launch-at-login is planned but not enabled in the current build.
-- Future expansion to other AI coding tools.
+- Launch-at-login is available as an explicit choice in Help.
+- Local Codex is the next integration, reflecting the founder's mixed workflow.
+  It is not implemented in this snapshot; cloud orchestration is excluded.
 
 ### Architecture
 
@@ -121,7 +117,7 @@ Breather menubar app (Tauri, localhost:17422)
     │   ├── Notifications: native macOS via mac-notification-sys
     │   └── Background timer: detects session timeout, sends summary
     └── Web frontend (HTML / CSS / JS in WebView)
-        ├── Character illustrations (idle / fresh / tired)
+        ├── Character illustrations (idle / fresh / tired) and attention status
         ├── Session stats (Today, Now, Interactions)
         └── Intensity slider (1 to 100, continuous)
 ```
@@ -132,10 +128,13 @@ Breather menubar app (Tauri, localhost:17422)
 
 Hook setup runs automatically, but lifecycle events are acknowledged
 without being recorded until the user explicitly clicks **Start monitoring**.
-The UI exposes checking, ready, active, waiting, not-found, and error states,
-with a safe retry path. After the first Start, monitoring resumes automatically
-on later launches. The sensitivity slider remains available and applies changes
-to the current work period immediately.
+The UI exposes checking, ready, Monitoring, Paused, not-found, and error states,
+with a safe retry path. Working and between-turn states share the Monitoring
+label; the illustrations and statistics communicate activity without a second
+On/Active label. After the first Start, monitoring resumes automatically
+on later launches unless the user explicitly paused or disconnected it. Pause
+is an immediate activity boundary and survives restart. The sensitivity slider
+remains available and applies changes to the current work period immediately.
 
 #### F1. Smart session tracking
 
@@ -147,6 +146,10 @@ Not just a clock. Tracks:
   Stop never increments it).
 - Prompting density over a sliding window, based on submissions rather
   than clustered background completions.
+- Values estimate observed tool activity, not verified human attention.
+  Current Claude can emit automatic Submit events. Autonomous loops, work
+  while away, and mixed-tool coverage require explicit compatibility testing;
+  the current candidate must not promise human-only interaction counts.
 - A five-minute all-idle gap resets continuous fatigue without splitting
   history. A 30-minute all-idle gap closes the work block and writes a
   summary.
@@ -176,12 +179,14 @@ reminder. Reminders have a jittered cooldown to avoid habituation.
 
 A single slider (1 to 100) controls sensitivity:
 
-- **Less (1)**: threshold ~80. Infrequent reminders.
+- **Less often (1)**: threshold ~80. Infrequent reminders.
 - **Balanced (50)**: threshold ~58.
-- **More (100)**: threshold ~35. More attentive.
+- **More often (100)**: threshold ~35. More attentive.
 
 Intermediate values interpolate smoothly. The slider also governs
-when the character changes to "tired."
+when the character changes to "tired." Adjustments save automatically with a
+brief Updated confirmation; failures restore the last accepted level. Changing
+the level while paused does not resume monitoring.
 
 #### F4. Warm notification text
 
@@ -217,6 +222,11 @@ when the character changes to "tired."
 Fade transitions between states. No countdown clock, no numeric
 progress bar.
 
+A matching paper-textured plug illustration temporarily replaces the character
+when setup or local storage needs attention. It shares the same illustration
+slot, palette, and fade transition. It is not another fatigue level and is not
+shown for ordinary Pause or intentional Disconnect.
+
 ---
 
 ## 5. Non-goals
@@ -239,7 +249,7 @@ progress bar.
 | Hook | Bash + curl | Minimal local Submit + Stop lifecycle events |
 | Notifications | mac-notification-sys | Native macOS, bound to app bundle ID |
 | Persistence | JSON | `~/.breather/state.json`, atomic writes |
-| Autostart | tauri-plugin-autostart | Bundled; enablement is planned |
+| Autostart | tauri-plugin-autostart | Optional toggle in Help |
 
 ### Install
 
@@ -305,9 +315,11 @@ targets for a future evaluation, not current numbers.
 
 ## 8. Scope
 
-### Current local MVP (unreleased)
+### Current 0.2.0 release candidate (unreleased)
 
-- Tauri macOS menubar app (current build workflow targets Apple silicon).
+- Tauri macOS menubar app with a manual universal Intel + Apple silicon
+  candidate workflow. Public distribution remains gated on Developer ID
+  signing, notarization, clean-device verification, and private beta sign-off.
 - Explicit first-use Start, visible operational status, and setup retry.
 - Claude Code Submit + Stop hooks → HTTP → app.
 - Session tracking (duration, interaction count, density).
@@ -319,15 +331,31 @@ targets for a future evaluation, not current numbers.
 - Rolling history (last 50 sessions).
 - "Interaction not saved" hint through Claude Code's `systemMessage`.
 - Breathing-room UI (Outfit font bundled locally, frosted glass).
+- Local-only diagnostics with allowlisted technical fields and explicit export;
+  no automatic upload, remote analytics, session replay, or user account.
+- A compact Help panel with durable Pause/Resume, launch-at-login,
+  notification testing, idempotent Claude repair, persistent disconnect,
+  privacy-previewed diagnostics export, and separate local-history deletion.
+- Maintainer CI, dependency/advisory checks, release checklist, checksums,
+  provenance attestation, and rollback guidance.
 
-### Future directions
+### Next bounded milestone
+
+Add local Codex alongside Claude using the existing shared timeline and two
+small event adapters. Namespace anonymous IDs by provider, show each connection
+separately, and require observed events before claiming it works. Codex trust
+must remain explicit. Handle failure/interruption without producing reminders;
+register only events the installed provider version supports. See [STATUS.md](STATUS.md).
+
+### Deferred directions
 
 - More refined pattern detection (e.g., explicit frustration-loop
   heuristics, repeated near-identical prompts).
 - Expansion to other AI coding tools (Cursor, VS Code extensions).
-- Optional, opt-in anonymous usage statistics.
+- Optional, off-by-default aggregate usage statistics only if a future product
+  decision genuinely needs them and the privacy notice is updated first.
 - User-editable reminder text.
-- Code signing and notarization for friction-free installation.
+- Signed automatic updates after the manual release path is proven reliable.
 
 ---
 

@@ -1,9 +1,13 @@
+mod controls;
+mod diagnostics;
 mod hook_install;
 mod messages;
 mod rules;
 mod server;
 mod state;
 
+use diagnostics::{DiagnosticCommandError, DiagnosticEvent, DiagnosticExport, Diagnostics};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{
@@ -11,7 +15,7 @@ use tauri::{
     Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder,
 };
 
-use state::StateManager;
+use state::{MonitoringPreference, SaveStatus, SessionSummary, StateManager};
 
 const WINDOW_LABEL: &str = "main";
 const WINDOW_WIDTH: f64 = 320.0;
@@ -28,12 +32,23 @@ enum HookSetupStatus {
     Checking,
     Ready,
     ClaudeNotFound,
+    Disconnected,
+    DisconnectError,
     Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HistoryHealth {
+    Ready,
+    WritePending,
+    Protected,
 }
 
 #[derive(Default)]
 struct MonitoringStatus {
     hook_setup: Mutex<HookSetupStatus>,
+    lifecycle: tokio::sync::Mutex<()>,
 }
 
 impl MonitoringStatus {
@@ -60,6 +75,10 @@ struct MonitoringStatusResponse {
     setup: HookSetupStatus,
     tracking: bool,
     enabled: bool,
+    configured: bool,
+    app_version: &'static str,
+    last_signal_at: Option<i64>,
+    history: HistoryHealth,
 }
 
 fn hook_setup_status(outcome: &hook_install::InstallOutcome) -> HookSetupStatus {
@@ -78,15 +97,78 @@ fn is_tracking(state: &state::AppState) -> bool {
         .is_some_and(|session| !session.in_flight.is_empty())
 }
 
-fn try_enable_monitoring(
-    setup: HookSetupStatus,
-    monitoring_enabled: &AtomicBool,
-) -> Result<(), &'static str> {
+fn should_send_session_summary(preference: MonitoringPreference, summary: &SessionSummary) -> bool {
+    preference.enabled
+        && !preference.disconnected
+        && summary.duration_minutes >= 5
+        && summary.interaction_count >= 5
+}
+
+fn should_reconcile_claude_hooks(is_primary_instance: bool) -> bool {
+    is_primary_instance
+}
+
+fn ensure_monitoring_can_start(setup: HookSetupStatus) -> Result<(), &'static str> {
     if setup != HookSetupStatus::Ready {
         return Err("Monitoring can only start after Claude Code setup is ready.");
     }
-    monitoring_enabled.store(true, Ordering::Release);
     Ok(())
+}
+
+fn ensure_claude_can_reconnect(
+    disconnected: bool,
+    setup: HookSetupStatus,
+) -> Result<(), &'static str> {
+    if !disconnected {
+        return Err("Claude is not currently disconnected.");
+    }
+    match setup {
+        HookSetupStatus::Disconnected => Ok(()),
+        HookSetupStatus::DisconnectError => {
+            Err("Finish the pending Claude disconnect before reconnecting.")
+        }
+        _ => Err("Claude can only be reconnected after a completed disconnect."),
+    }
+}
+
+fn history_health(health: state::PersistenceHealth) -> HistoryHealth {
+    if !health.enabled {
+        HistoryHealth::Protected
+    } else if health.recent_failure {
+        HistoryHealth::WritePending
+    } else {
+        HistoryHealth::Ready
+    }
+}
+
+const MONITORING_PERSISTENCE_UNAVAILABLE: &str =
+    "Monitoring could not be changed while local history is protected.";
+const MONITORING_WRITE_PENDING: &str =
+    "Monitoring could not be changed because the setting was not saved safely.";
+const PREVIOUS_MONITORING_SETTING_ACTIVE: &str =
+    "Your previous monitoring setting is still active. Check that your disk has free space, then try again.";
+const MONITORING_PAUSED_FOR_RUN: &str =
+    "Monitoring is paused for this run, but Breather could not save that preference. Keep Breather open and check that your disk has free space.";
+
+fn monitoring_save_result(
+    result: Result<SaveStatus, state::SaveError>,
+    app_handle: &tauri::AppHandle,
+    write_failure_message: &'static str,
+) -> Result<(), String> {
+    match result {
+        Ok(SaveStatus::Saved | SaveStatus::Unchanged) => Ok(()),
+        Ok(SaveStatus::Disabled) => Err(MONITORING_PERSISTENCE_UNAVAILABLE.to_owned()),
+        Err(error) => {
+            if error.should_notify_user() {
+                server::send_notification(
+                    app_handle,
+                    "Breather couldn't save this change",
+                    write_failure_message,
+                );
+            }
+            Err(MONITORING_WRITE_PENDING.to_owned())
+        }
+    }
 }
 
 fn retry_setup_result(outcome: &hook_install::InstallOutcome) -> Result<(), String> {
@@ -140,30 +222,68 @@ fn get_today_total(state_mgr: tauri::State<'_, Arc<StateManager>>) -> u32 {
 fn get_monitoring_status(
     state_mgr: tauri::State<'_, Arc<StateManager>>,
     monitoring_status: tauri::State<'_, Arc<MonitoringStatus>>,
-    monitoring_enabled: tauri::State<'_, Arc<AtomicBool>>,
 ) -> MonitoringStatusResponse {
     let setup = monitoring_status.hook_setup();
     let tracking = is_tracking(&state_mgr.state.lock().unwrap());
-    let enabled = monitoring_enabled.load(Ordering::Acquire);
+    let preference = state_mgr.monitoring_preference();
     MonitoringStatusResponse {
         setup,
         tracking,
-        enabled,
+        enabled: preference.enabled && !preference.disconnected,
+        configured: preference.configured,
+        app_version: env!("CARGO_PKG_VERSION"),
+        last_signal_at: state_mgr.last_signal_at(),
+        history: history_health(state_mgr.persistence_health()),
     }
 }
 
 #[tauri::command]
-fn enable_monitoring(
+async fn enable_monitoring(
     app_handle: tauri::AppHandle,
+    state_mgr: tauri::State<'_, Arc<StateManager>>,
     monitoring_status: tauri::State<'_, Arc<MonitoringStatus>>,
     monitoring_enabled: tauri::State<'_, Arc<AtomicBool>>,
+    diagnostics: tauri::State<'_, Arc<Diagnostics>>,
 ) -> Result<(), String> {
-    try_enable_monitoring(
-        monitoring_status.hook_setup(),
-        monitoring_enabled.inner().as_ref(),
-    )
-    .map_err(str::to_owned)?;
+    let _lifecycle = monitoring_status.lifecycle.lock().await;
+    ensure_monitoring_can_start(monitoring_status.hook_setup()).map_err(str::to_owned)?;
+    monitoring_save_result(
+        state_mgr.set_monitoring_enabled_and_save(true),
+        &app_handle,
+        PREVIOUS_MONITORING_SETTING_ACTIVE,
+    )?;
+    monitoring_enabled.store(true, Ordering::Release);
+    diagnostics.record(DiagnosticEvent::MonitoringEnabled);
     app_handle.emit("monitoring-status-updated", ()).ok();
+    Ok(())
+}
+
+#[tauri::command]
+async fn disable_monitoring(
+    app_handle: tauri::AppHandle,
+    state_mgr: tauri::State<'_, Arc<StateManager>>,
+    monitoring_status: tauri::State<'_, Arc<MonitoringStatus>>,
+    monitoring_enabled: tauri::State<'_, Arc<AtomicBool>>,
+    diagnostics: tauri::State<'_, Arc<Diagnostics>>,
+) -> Result<(), String> {
+    let _lifecycle = monitoring_status.lifecycle.lock().await;
+    // Stop new HTTP work before waiting on the state transaction. The state
+    // layer also checks the durable flag under its own mutex, closing the
+    // narrow race for requests that observed the previous atomic value.
+    monitoring_enabled.store(false, Ordering::Release);
+    if let Err(error) = monitoring_save_result(
+        state_mgr.set_monitoring_enabled_and_save(false),
+        &app_handle,
+        MONITORING_PAUSED_FOR_RUN,
+    ) {
+        diagnostics.record(DiagnosticEvent::MonitoringPaused);
+        app_handle.emit("monitoring-status-updated", ()).ok();
+        app_handle.emit("session-updated", ()).ok();
+        return Err(error);
+    }
+    diagnostics.record(DiagnosticEvent::MonitoringPaused);
+    app_handle.emit("monitoring-status-updated", ()).ok();
+    app_handle.emit("session-updated", ()).ok();
     Ok(())
 }
 
@@ -175,9 +295,76 @@ fn show_onboarding_window(app_handle: tauri::AppHandle) {
 #[tauri::command]
 async fn retry_monitoring_setup(
     app_handle: tauri::AppHandle,
+    state_mgr: tauri::State<'_, Arc<StateManager>>,
     monitoring_status: tauri::State<'_, Arc<MonitoringStatus>>,
+    diagnostics: tauri::State<'_, Arc<Diagnostics>>,
 ) -> Result<(), String> {
+    let _lifecycle = monitoring_status.lifecycle.lock().await;
     let monitoring_status = monitoring_status.inner().clone();
+    monitoring_status
+        .begin_hook_setup()
+        .map_err(str::to_owned)?;
+    app_handle.emit("monitoring-status-updated", ()).ok();
+
+    if state_mgr.monitoring_preference().disconnected {
+        let outcome = tokio::task::spawn_blocking(hook_install::disconnect_claude)
+            .await
+            .unwrap_or(hook_install::DisconnectOutcome::Error("join failed".into()));
+        let result = match outcome {
+            hook_install::DisconnectOutcome::Disconnected
+            | hook_install::DisconnectOutcome::AlreadyDisconnected
+            | hook_install::DisconnectOutcome::ClaudeNotFound => {
+                diagnostics.record(DiagnosticEvent::ClaudeDisconnected);
+                monitoring_status.set_hook_setup(HookSetupStatus::Disconnected);
+                Ok(())
+            }
+            hook_install::DisconnectOutcome::Error(_) => {
+                diagnostics.record(DiagnosticEvent::HookSetupFailed);
+                monitoring_status.set_hook_setup(HookSetupStatus::DisconnectError);
+                Err(DISCONNECT_FAILED.to_owned())
+            }
+        };
+        app_handle.emit("monitoring-status-updated", ()).ok();
+        return result;
+    }
+
+    let outcome = tokio::task::spawn_blocking(hook_install::ensure_hook_installed)
+        .await
+        .unwrap_or(hook_install::InstallOutcome::Error("join failed".into()));
+    diagnostics.record(diagnostic_hook_setup_event(&outcome));
+    let mut setup = hook_setup_status(&outcome);
+    let mut result = retry_setup_result(&outcome);
+    if result.is_ok() {
+        if let Err(error) = monitoring_save_result(
+            state_mgr.set_claude_disconnected_and_save(false),
+            &app_handle,
+            PREVIOUS_MONITORING_SETTING_ACTIVE,
+        ) {
+            setup = HookSetupStatus::Error;
+            result = Err(error);
+        }
+    }
+    monitoring_status.set_hook_setup(setup);
+    app_handle.emit("monitoring-status-updated", ()).ok();
+
+    result
+}
+
+const DISCONNECT_FAILED: &str =
+    "Claude could not be disconnected safely. Your settings were not guessed or overwritten.";
+const RECONNECT_FAILED: &str = "Claude could not be reconnected safely. Monitoring remains paused.";
+
+#[tauri::command]
+async fn reconnect_claude(
+    app_handle: tauri::AppHandle,
+    state_mgr: tauri::State<'_, Arc<StateManager>>,
+    monitoring_status: tauri::State<'_, Arc<MonitoringStatus>>,
+    diagnostics: tauri::State<'_, Arc<Diagnostics>>,
+) -> Result<(), String> {
+    let _lifecycle = monitoring_status.lifecycle.lock().await;
+    let preference = state_mgr.monitoring_preference();
+    ensure_claude_can_reconnect(preference.disconnected, monitoring_status.hook_setup())
+        .map_err(str::to_owned)?;
     monitoring_status
         .begin_hook_setup()
         .map_err(str::to_owned)?;
@@ -186,10 +373,137 @@ async fn retry_monitoring_setup(
     let outcome = tokio::task::spawn_blocking(hook_install::ensure_hook_installed)
         .await
         .unwrap_or(hook_install::InstallOutcome::Error("join failed".into()));
-    monitoring_status.set_hook_setup(hook_setup_status(&outcome));
+    diagnostics.record(diagnostic_hook_setup_event(&outcome));
+
+    if retry_setup_result(&outcome).is_err() {
+        // The durable disconnect preference remains authoritative. Keep the
+        // UI on Reconnect instead of routing a failed reconnect through the
+        // ordinary setup repair path, which intentionally removes hooks while
+        // disconnected.
+        monitoring_status.set_hook_setup(HookSetupStatus::Disconnected);
+        app_handle.emit("monitoring-status-updated", ()).ok();
+        return match outcome {
+            hook_install::InstallOutcome::ClaudeNotFound => {
+                Err("Claude Code was not found. Install it, then reconnect.".into())
+            }
+            _ => Err(RECONNECT_FAILED.to_owned()),
+        };
+    }
+
+    if monitoring_save_result(
+        state_mgr.set_claude_disconnected_and_save(false),
+        &app_handle,
+        PREVIOUS_MONITORING_SETTING_ACTIVE,
+    )
+    .is_err()
+    {
+        diagnostics.record(DiagnosticEvent::HookSetupFailed);
+        // Installing the hook precedes the durable preference update so a
+        // crash can always reconcile from `disconnected = true`. If that
+        // update cannot be saved, remove the just-installed hook again before
+        // returning whenever it is safe to do so.
+        let rollback = tokio::task::spawn_blocking(hook_install::disconnect_claude)
+            .await
+            .unwrap_or(hook_install::DisconnectOutcome::Error("join failed".into()));
+        match rollback {
+            hook_install::DisconnectOutcome::Disconnected
+            | hook_install::DisconnectOutcome::AlreadyDisconnected
+            | hook_install::DisconnectOutcome::ClaudeNotFound => {
+                monitoring_status.set_hook_setup(HookSetupStatus::Disconnected);
+            }
+            hook_install::DisconnectOutcome::Error(_) => {
+                diagnostics.record(DiagnosticEvent::HookSetupFailed);
+                monitoring_status.set_hook_setup(HookSetupStatus::DisconnectError);
+            }
+        }
+        app_handle.emit("monitoring-status-updated", ()).ok();
+        return Err(RECONNECT_FAILED.to_owned());
+    }
+
+    // Clearing the disconnect preference deliberately does not enable
+    // monitoring. The next explicit user action is Resume monitoring.
+    monitoring_status.set_hook_setup(HookSetupStatus::Ready);
+    app_handle.emit("monitoring-status-updated", ()).ok();
+    Ok(())
+}
+
+#[tauri::command]
+async fn disconnect_claude(
+    app_handle: tauri::AppHandle,
+    state_mgr: tauri::State<'_, Arc<StateManager>>,
+    monitoring_status: tauri::State<'_, Arc<MonitoringStatus>>,
+    monitoring_enabled: tauri::State<'_, Arc<AtomicBool>>,
+    diagnostics: tauri::State<'_, Arc<Diagnostics>>,
+) -> Result<(), String> {
+    let _lifecycle = monitoring_status.lifecycle.lock().await;
+    let previous_setup = monitoring_status.hook_setup();
+    monitoring_status
+        .begin_hook_setup()
+        .map_err(str::to_owned)?;
     app_handle.emit("monitoring-status-updated", ()).ok();
 
-    retry_setup_result(&outcome)
+    monitoring_enabled.store(false, Ordering::Release);
+    if let Err(error) = monitoring_save_result(
+        state_mgr.set_claude_disconnected_and_save(true),
+        &app_handle,
+        MONITORING_PAUSED_FOR_RUN,
+    ) {
+        monitoring_status.set_hook_setup(previous_setup);
+        diagnostics.record(DiagnosticEvent::MonitoringPaused);
+        app_handle.emit("monitoring-status-updated", ()).ok();
+        app_handle.emit("session-updated", ()).ok();
+        return Err(error);
+    }
+
+    let outcome = tokio::task::spawn_blocking(hook_install::disconnect_claude)
+        .await
+        .unwrap_or(hook_install::DisconnectOutcome::Error("join failed".into()));
+    match outcome {
+        hook_install::DisconnectOutcome::Disconnected
+        | hook_install::DisconnectOutcome::AlreadyDisconnected
+        | hook_install::DisconnectOutcome::ClaudeNotFound => {
+            diagnostics.record(DiagnosticEvent::ClaudeDisconnected);
+            monitoring_status.set_hook_setup(HookSetupStatus::Disconnected);
+            app_handle.emit("monitoring-status-updated", ()).ok();
+            app_handle.emit("session-updated", ()).ok();
+            Ok(())
+        }
+        hook_install::DisconnectOutcome::Error(_) => {
+            diagnostics.record(DiagnosticEvent::HookSetupFailed);
+            monitoring_status.set_hook_setup(HookSetupStatus::DisconnectError);
+            app_handle.emit("monitoring-status-updated", ()).ok();
+            server::send_notification(
+                &app_handle,
+                "Claude disconnect needs attention",
+                "Monitoring is paused, but Breather left Claude settings unchanged because it could not remove the hooks safely.",
+            );
+            Err(DISCONNECT_FAILED.to_owned())
+        }
+    }
+}
+
+fn diagnostic_hook_setup_event(outcome: &hook_install::InstallOutcome) -> DiagnosticEvent {
+    match outcome {
+        hook_install::InstallOutcome::Installed
+        | hook_install::InstallOutcome::AlreadyInstalled => DiagnosticEvent::HookSetupReady,
+        hook_install::InstallOutcome::ClaudeNotFound => DiagnosticEvent::HookSetupClaudeUnavailable,
+        hook_install::InstallOutcome::Error(_) => DiagnosticEvent::HookSetupFailed,
+    }
+}
+
+#[tauri::command]
+fn get_diagnostics_snapshot(
+    diagnostics: tauri::State<'_, Arc<Diagnostics>>,
+) -> Result<DiagnosticExport, DiagnosticCommandError> {
+    diagnostics.preview()
+}
+
+#[tauri::command]
+fn export_diagnostics(
+    diagnostics: tauri::State<'_, Arc<Diagnostics>>,
+    destination_path: String,
+) -> Result<DiagnosticExport, DiagnosticCommandError> {
+    diagnostics.export_to(Path::new(&destination_path))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -198,16 +512,32 @@ pub fn run() {
     // app instance cannot bind this listener, so it stays read/write-disabled
     // and cannot overwrite the running instance's newer state on exit.
     let server_listener = server::bind_listener();
+    let is_primary_instance = server_listener.is_ok();
     let state_mgr = Arc::new(StateManager::new());
     let monitoring_status = Arc::new(MonitoringStatus::default());
-    let monitoring_enabled = Arc::new(AtomicBool::new(false));
     let state_persistence_failed = server_listener.is_ok() && !state_mgr.activate_persistence();
+    let monitoring_preference = state_mgr.monitoring_preference();
+    let monitoring_enabled = Arc::new(AtomicBool::new(
+        monitoring_preference.enabled && !monitoring_preference.disconnected,
+    ));
+
+    // Free-form application errors can contain user paths. Keep them out of
+    // persistent files; the typed diagnostics store below is the only release
+    // channel that writes support data to disk.
+    let log_builder = tauri_plugin_log::Builder::default().clear_targets();
+    #[cfg(debug_assertions)]
+    let log_builder = log_builder
+        .target(tauri_plugin_log::Target::new(
+            tauri_plugin_log::TargetKind::Stdout,
+        ))
+        .level(log::LevelFilter::Info);
+    #[cfg(not(debug_assertions))]
+    let log_builder = log_builder.level(log::LevelFilter::Off);
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_log::Builder::default()
-            .level(log::LevelFilter::Info)
-            .build())
+        .plugin(log_builder.build())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -222,14 +552,71 @@ pub fn run() {
             get_today_total,
             get_monitoring_status,
             enable_monitoring,
+            disable_monitoring,
             show_onboarding_window,
             retry_monitoring_setup,
+            reconnect_claude,
+            disconnect_claude,
+            controls::get_launch_at_login,
+            controls::set_launch_at_login,
+            controls::test_notification,
+            controls::clear_activity,
+            controls::choose_diagnostics_destination,
+            get_diagnostics_snapshot,
+            export_diagnostics,
         ])
         .setup(move |app| {
+            let diagnostics = Arc::new(
+                dirs::home_dir()
+                    .map(|home| {
+                        Diagnostics::initialize(
+                            home.join(".breather").join("diagnostics"),
+                            is_primary_instance,
+                        )
+                    })
+                    .unwrap_or_else(Diagnostics::unavailable),
+            );
+            app.manage(diagnostics.clone());
+            diagnostics::install_panic_hook(diagnostics.clone());
+            if is_primary_instance {
+                diagnostics.record(DiagnosticEvent::ServerListenerReady);
+                diagnostics.record(if state_persistence_failed {
+                    DiagnosticEvent::StatePersistenceUnavailable
+                } else {
+                    DiagnosticEvent::StatePersistenceReady
+                });
+                let diagnostics_for_maintenance = diagnostics.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
+                        diagnostics_for_maintenance.maintain();
+                    }
+                });
+            }
+
             #[cfg(target_os = "macos")]
             {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
                 server::init_macos_notifications(&app.config().identifier);
+            }
+
+            // A listener loser must not touch Claude settings at all. Start
+            // only the failure path, which reports the occupied port and exits;
+            // both install and durable-disconnect reconciliation are skipped.
+            if !should_reconcile_claude_hooks(is_primary_instance) {
+                let mgr = state_mgr.clone();
+                let monitoring_enabled_for_server = monitoring_enabled.clone();
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    server::start_server(
+                        server_listener,
+                        mgr,
+                        monitoring_enabled_for_server,
+                        handle,
+                    )
+                    .await;
+                });
+                return Ok(());
             }
 
             if state_persistence_failed {
@@ -245,44 +632,87 @@ pub fn run() {
             // (webview, HTML, CSS, fonts are all loaded before the user asks).
             create_window(&app.handle().clone(), false);
 
-            // Connect to Claude Code: install hook.sh and register it in
-            // settings.json (idempotent, safe to run every launch).
-            let handle_for_hook = app.handle().clone();
-            let monitoring_status_for_hook = monitoring_status.clone();
-            tauri::async_runtime::spawn(async move {
-                // Run on a blocking thread so file I/O doesn't stall the runtime.
-                let outcome = tokio::task::spawn_blocking(hook_install::ensure_hook_installed)
-                    .await
-                    .unwrap_or(hook_install::InstallOutcome::Error("join failed".into()));
-                monitoring_status_for_hook.set_hook_setup(hook_setup_status(&outcome));
-                handle_for_hook.emit("monitoring-status-updated", ()).ok();
-                match outcome {
-                    hook_install::InstallOutcome::Installed => {
-                        server::send_notification(
-                            &handle_for_hook,
-                            "Breather setup is ready",
-                            "Choose your reminder level, then click Start monitoring.",
-                        );
-                        show_main_window(&handle_for_hook);
+            // A deliberate Disconnect survives restart. Pause does not remove
+            // the hooks, but Disconnect must never be silently undone here.
+            // Reconcile an interrupted disconnect before claiming success so
+            // a crash between saving intent and editing Claude settings cannot
+            // leave a hidden active hook behind.
+            if monitoring_preference.disconnected {
+                let handle_for_disconnect = app.handle().clone();
+                let monitoring_status_for_disconnect = monitoring_status.clone();
+                let diagnostics_for_disconnect = diagnostics.clone();
+                tauri::async_runtime::spawn(async move {
+                    let outcome = tokio::task::spawn_blocking(hook_install::disconnect_claude)
+                        .await
+                        .unwrap_or(hook_install::DisconnectOutcome::Error(
+                            "join failed".into(),
+                        ));
+                    match outcome {
+                        hook_install::DisconnectOutcome::Disconnected
+                        | hook_install::DisconnectOutcome::AlreadyDisconnected
+                        | hook_install::DisconnectOutcome::ClaudeNotFound => {
+                            monitoring_status_for_disconnect
+                                .set_hook_setup(HookSetupStatus::Disconnected);
+                            log::info!("Claude hooks remain disconnected by user preference");
+                        }
+                        hook_install::DisconnectOutcome::Error(_) => {
+                            monitoring_status_for_disconnect
+                                .set_hook_setup(HookSetupStatus::DisconnectError);
+                            diagnostics_for_disconnect.record(DiagnosticEvent::HookSetupFailed);
+                            server::send_notification(
+                                &handle_for_disconnect,
+                                "Claude disconnect needs attention",
+                                "Monitoring remains paused, but Breather could not verify that its Claude hooks were removed safely.",
+                            );
+                            show_main_window(&handle_for_disconnect);
+                        }
                     }
-                    hook_install::InstallOutcome::ClaudeNotFound => {
-                        log::info!("Claude Code not detected; hook not installed");
-                        show_main_window(&handle_for_hook);
+                    handle_for_disconnect
+                        .emit("monitoring-status-updated", ())
+                        .ok();
+                });
+            } else {
+                // Connect to Claude Code: install hook.sh and register it in
+                // settings.json (idempotent, safe to run every launch).
+                let handle_for_hook = app.handle().clone();
+                let monitoring_status_for_hook = monitoring_status.clone();
+                let diagnostics_for_hook = diagnostics.clone();
+                tauri::async_runtime::spawn(async move {
+                    // Run on a blocking thread so file I/O doesn't stall the runtime.
+                    let outcome = tokio::task::spawn_blocking(hook_install::ensure_hook_installed)
+                        .await
+                        .unwrap_or(hook_install::InstallOutcome::Error("join failed".into()));
+                    diagnostics_for_hook.record(diagnostic_hook_setup_event(&outcome));
+                    monitoring_status_for_hook.set_hook_setup(hook_setup_status(&outcome));
+                    handle_for_hook.emit("monitoring-status-updated", ()).ok();
+                    match outcome {
+                        hook_install::InstallOutcome::Installed => {
+                            server::send_notification(
+                                &handle_for_hook,
+                                "Breather setup is ready",
+                                "Choose your reminder level, then click Start monitoring.",
+                            );
+                            show_main_window(&handle_for_hook);
+                        }
+                        hook_install::InstallOutcome::ClaudeNotFound => {
+                            log::info!("Claude Code not detected; hook not installed");
+                            show_main_window(&handle_for_hook);
+                        }
+                        hook_install::InstallOutcome::AlreadyInstalled => {
+                            log::info!("hook already registered");
+                        }
+                        hook_install::InstallOutcome::Error(_) => {
+                            log::warn!("hook install failed");
+                            server::send_notification(
+                                &handle_for_hook,
+                                "Breather setup needs attention",
+                                "Your Claude Code settings were left unchanged because they could not be updated safely.",
+                            );
+                            show_main_window(&handle_for_hook);
+                        }
                     }
-                    hook_install::InstallOutcome::AlreadyInstalled => {
-                        log::info!("hook already registered");
-                    }
-                    hook_install::InstallOutcome::Error(e) => {
-                        log::warn!("hook install failed: {}", e);
-                        server::send_notification(
-                            &handle_for_hook,
-                            "Breather setup needs attention",
-                            "Your Claude Code settings were left unchanged because they could not be updated safely.",
-                        );
-                        show_main_window(&handle_for_hook);
-                    }
-                }
-            });
+                });
+            }
 
             // Right-click menu: just Quit.
             let quit = MenuItem::with_id(app, "quit", "Quit Breather", true, None::<&str>)?;
@@ -342,22 +772,29 @@ pub fn run() {
             // Background timer: check for stale sessions every 2 minutes.
             let mgr2 = state_mgr.clone();
             let handle2 = app.handle().clone();
+            let monitoring_status_for_stale = monitoring_status.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                    // Serialize session closure with explicit lifecycle commands;
+                    // the worker also rechecks its generation at OS dispatch.
+                    let _lifecycle = monitoring_status_for_stale.lifecycle.lock().await;
+                    let generation = mgr2.monitoring_generation();
                     let summary = mgr2.check_and_close_stale();
                     // Retry any dirty state on every tick. StateManager avoids
                     // disk I/O when nothing has changed.
                     let _ = server::save_state_or_notify(&mgr2, &handle2);
                     if let Some(summary) = summary {
                         handle2.emit("session-updated", ()).ok();
-                        if summary.duration_minutes >= 5 && summary.interaction_count >= 5 {
+                        if should_send_session_summary(mgr2.monitoring_preference(), &summary) {
                             let msg = format!(
                                 "Session complete. {}, {} interactions. Nice work, go get some air.",
                                 server::format_duration(summary.duration_minutes),
                                 summary.interaction_count
                             );
-                            server::send_notification(&handle2, "Breather", &msg);
+                            server::send_monitoring_notification(
+                                &handle2, &mgr2, generation, "Breather", &msg,
+                            );
                         }
                     }
                 }
@@ -379,6 +816,13 @@ pub fn run() {
                                 api.prevent_exit();
                             }
                         }
+                    }
+                }
+                // This is emitted only after exit can no longer be prevented,
+                // so a failed state save never clears the unclean-run marker.
+                RunEvent::Exit => {
+                    if let Some(diagnostics) = app.try_state::<Arc<Diagnostics>>() {
+                        diagnostics.finish_cleanly();
                     }
                 }
                 // Fires when macOS re-activates the app (e.g. user clicks a
@@ -463,6 +907,12 @@ mod tests {
     }
 
     #[test]
+    fn listener_loser_skips_every_claude_settings_reconciliation() {
+        assert!(should_reconcile_claude_hooks(true));
+        assert!(!should_reconcile_claude_hooks(false));
+    }
+
+    #[test]
     fn tracking_requires_an_in_flight_turn() {
         let mut state = state::AppState::default();
         assert!(!is_tracking(&state));
@@ -480,35 +930,132 @@ mod tests {
     }
 
     #[test]
+    fn explicit_pause_or_disconnect_suppresses_delayed_session_summary() {
+        let summary = state::SessionSummary {
+            duration_minutes: 30,
+            interaction_count: 20,
+            ..state::SessionSummary::default()
+        };
+        assert!(should_send_session_summary(
+            state::MonitoringPreference {
+                configured: true,
+                enabled: true,
+                disconnected: false,
+            },
+            &summary,
+        ));
+        assert!(!should_send_session_summary(
+            state::MonitoringPreference {
+                configured: true,
+                enabled: false,
+                disconnected: false,
+            },
+            &summary,
+        ));
+        assert!(!should_send_session_summary(
+            state::MonitoringPreference {
+                configured: true,
+                enabled: false,
+                disconnected: true,
+            },
+            &summary,
+        ));
+    }
+
+    #[test]
     fn monitoring_status_json_contract_is_stable() {
         let value = serde_json::to_value(MonitoringStatusResponse {
             setup: HookSetupStatus::Ready,
             tracking: true,
             enabled: true,
+            configured: true,
+            app_version: "0.2.0-test",
+            last_signal_at: Some(1234),
+            history: HistoryHealth::Ready,
         })
         .unwrap();
 
         assert_eq!(
             value,
-            serde_json::json!({"setup": "ready", "tracking": true, "enabled": true})
+            serde_json::json!({
+                "setup": "ready",
+                "tracking": true,
+                "enabled": true,
+                "configured": true,
+                "app_version": "0.2.0-test",
+                "last_signal_at": 1234,
+                "history": "ready"
+            })
         );
     }
 
     #[test]
     fn monitoring_can_only_be_enabled_when_setup_is_ready() {
-        let enabled = AtomicBool::new(false);
-
         for setup in [
             HookSetupStatus::Checking,
             HookSetupStatus::ClaudeNotFound,
+            HookSetupStatus::Disconnected,
+            HookSetupStatus::DisconnectError,
             HookSetupStatus::Error,
         ] {
-            assert!(try_enable_monitoring(setup, &enabled).is_err());
-            assert!(!enabled.load(Ordering::Acquire));
+            assert!(ensure_monitoring_can_start(setup).is_err());
         }
 
-        assert!(try_enable_monitoring(HookSetupStatus::Ready, &enabled).is_ok());
-        assert!(enabled.load(Ordering::Acquire));
+        assert!(ensure_monitoring_can_start(HookSetupStatus::Ready).is_ok());
+    }
+
+    #[test]
+    fn reconnect_requires_durable_and_fully_completed_disconnect() {
+        assert!(ensure_claude_can_reconnect(true, HookSetupStatus::Disconnected).is_ok());
+
+        assert!(ensure_claude_can_reconnect(false, HookSetupStatus::Disconnected).is_err());
+        for setup in [
+            HookSetupStatus::Checking,
+            HookSetupStatus::Ready,
+            HookSetupStatus::ClaudeNotFound,
+            HookSetupStatus::DisconnectError,
+            HookSetupStatus::Error,
+        ] {
+            assert!(ensure_claude_can_reconnect(true, setup).is_err());
+        }
+    }
+
+    #[test]
+    fn history_health_prefers_protection_then_pending_writes() {
+        assert_eq!(
+            history_health(state::PersistenceHealth {
+                enabled: false,
+                write_pending: true,
+                recent_failure: true,
+            }),
+            HistoryHealth::Protected
+        );
+        assert_eq!(
+            history_health(state::PersistenceHealth {
+                enabled: true,
+                write_pending: true,
+                recent_failure: true,
+            }),
+            HistoryHealth::WritePending
+        );
+        // Ordinary dirty state exists briefly between an event and its save;
+        // it is not a failure and should not alarm the support UI.
+        assert_eq!(
+            history_health(state::PersistenceHealth {
+                enabled: true,
+                write_pending: true,
+                recent_failure: false,
+            }),
+            HistoryHealth::Ready
+        );
+        assert_eq!(
+            history_health(state::PersistenceHealth {
+                enabled: true,
+                write_pending: false,
+                recent_failure: false,
+            }),
+            HistoryHealth::Ready
+        );
     }
 
     #[test]

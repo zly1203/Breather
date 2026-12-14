@@ -9,8 +9,10 @@
 //!      one for Stop.
 //!      Back up the file before modifying.
 
+use rand::RngCore;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
@@ -25,13 +27,99 @@ use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 /// The hook script content, embedded at compile time.
 const HOOK_SCRIPT: &str = include_str!("../../hook/hook.sh");
 const LEGACY_HOOK_SCRIPT: &str = include_str!("../../hook/hook.legacy.sh");
 const LEGACY_P0_HOOK_SCRIPT: &str = include_str!("../../hook/hook.legacy-p0.sh");
+const LEGACY_PRE_AUTH_HOOK_SCRIPT: &str = include_str!("../../hook/hook.legacy-pre-auth.sh");
+const LEGACY_AUTH_V1_HOOK_SCRIPT: &str = include_str!("../../hook/hook.legacy-auth-v1.sh");
+const LEGACY_AUTH_V2_HOOK_SCRIPT: &str = include_str!("../../hook/hook.legacy-auth-v2.sh");
 const CANONICAL_EVENTS: [&str; 2] = ["UserPromptSubmit", "Stop"];
+pub(crate) const AUTH_TOKEN_FILE_NAME: &str = "auth-token";
+const AUTH_TOKEN_BYTES: usize = 32;
+const AUTH_TOKEN_HEX_LEN: usize = AUTH_TOKEN_BYTES * 2;
+
+/// Process-local representation deliberately has no Debug or Display impl so
+/// routine diagnostics cannot accidentally print the credential.
+#[derive(Clone)]
+pub(crate) struct AuthToken([u8; AUTH_TOKEN_BYTES]);
+
+impl AuthToken {
+    pub(crate) fn verify_hmac_sha256(&self, message: &[u8], encoded_signature: &str) -> bool {
+        let Some(candidate) = decode_auth_token(encoded_signature.as_bytes()) else {
+            return false;
+        };
+        let expected = self.hmac_sha256(message);
+        let mut difference = 0_u8;
+        for (expected, provided) in expected.iter().zip(candidate) {
+            difference |= *expected ^ provided;
+        }
+        difference == 0
+    }
+
+    fn hmac_sha256(&self, message: &[u8]) -> [u8; 32] {
+        const SHA256_BLOCK_BYTES: usize = 64;
+        let mut inner_pad = [0x36_u8; SHA256_BLOCK_BYTES];
+        let mut outer_pad = [0x5c_u8; SHA256_BLOCK_BYTES];
+        for (index, byte) in self.0.iter().copied().enumerate() {
+            inner_pad[index] ^= byte;
+            outer_pad[index] ^= byte;
+        }
+
+        let mut inner = Sha256::new();
+        inner.update(inner_pad);
+        inner.update(message);
+        let inner_digest = inner.finalize();
+
+        let mut outer = Sha256::new();
+        outer.update(outer_pad);
+        outer.update(inner_digest);
+        outer.finalize().into()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sign_hmac_hex_for_test(&self, message: &[u8]) -> String {
+        self.hmac_sha256(message)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn matches_encoded(&self, encoded: &str) -> bool {
+        let Some(candidate) = decode_auth_token(encoded.as_bytes()) else {
+            return false;
+        };
+        let mut difference = 0_u8;
+        for (expected, provided) in self.0.iter().zip(candidate) {
+            difference |= *expected ^ provided;
+        }
+        difference == 0
+    }
+}
+
+fn decode_auth_token(encoded: &[u8]) -> Option<[u8; AUTH_TOKEN_BYTES]> {
+    if encoded.len() != AUTH_TOKEN_HEX_LEN {
+        return None;
+    }
+    let mut decoded = [0_u8; AUTH_TOKEN_BYTES];
+    for (index, output) in decoded.iter_mut().enumerate() {
+        let high = decode_hex_nibble(encoded[index * 2])?;
+        let low = decode_hex_nibble(encoded[index * 2 + 1])?;
+        *output = (high << 4) | low;
+    }
+    Some(decoded)
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
 
 struct StrictJson(Value);
 
@@ -382,6 +470,128 @@ fn unique_entry_name(base: &OsStr, kind: &str) -> io::Result<std::ffi::OsString>
     Ok(name)
 }
 
+pub(crate) fn load_or_create_auth_token() -> io::Result<AuthToken> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home directory is unavailable"))?;
+    load_or_create_auth_token_at(&home.join(".breather").join(AUTH_TOKEN_FILE_NAME))
+        .map(|(token, _)| token)
+}
+
+/// Atomically load or publish the local HTTP credential. The boolean is true
+/// only for the process that created the final file; concurrent starters all
+/// converge on the same winner without ever observing a partial token.
+pub(crate) fn load_or_create_auth_token_at(token_path: &Path) -> io::Result<(AuthToken, bool)> {
+    #[cfg(not(unix))]
+    return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "safe authentication token storage requires Unix openat support",
+    ));
+
+    #[cfg(unix)]
+    {
+        let parent_path = token_path.parent().unwrap_or_else(|| Path::new("."));
+        let directory = AnchoredDir::open_or_create(parent_path)?;
+        let token_name = entry_name(token_path)?;
+        match read_auth_token(&directory, token_name) {
+            Ok(token) => return Ok((token, false)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+
+        let mut secret = [0_u8; AUTH_TOKEN_BYTES];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut secret)
+            .map_err(|_| io::Error::other("secure random number generator is unavailable"))?;
+        let token = AuthToken(secret);
+        let contents = encode_auth_token(&secret);
+        let temporary_name = unique_entry_name(token_name, "tmp")?;
+        let mut temporary = directory.create_new_file(&temporary_name, 0o600)?;
+        let result = (|| {
+            temporary.write_all(&contents)?;
+            temporary.set_permissions(fs::Permissions::from_mode(0o600))?;
+            temporary.sync_all()?;
+            drop(temporary);
+
+            match directory.rename_no_replace(&temporary_name, token_name) {
+                Ok(()) => {
+                    directory.sync()?;
+                    Ok((token, true))
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    directory.unlink(&temporary_name)?;
+                    directory.sync()?;
+                    Ok((read_auth_token(&directory, token_name)?, false))
+                }
+                Err(error) => Err(error),
+            }
+        })();
+        if result.is_err() {
+            let _ = directory.unlink(&temporary_name);
+        }
+        result
+    }
+}
+
+#[cfg(unix)]
+fn read_auth_token(directory: &AnchoredDir, token_name: &OsStr) -> io::Result<AuthToken> {
+    use std::io::Read;
+
+    let mut file = directory.open_file(token_name)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "authentication token is not a regular file",
+        ));
+    }
+    if metadata.mode() & 0o7777 != 0o600 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "authentication token must have private 0600 permissions",
+        ));
+    }
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "authentication token is not owned by the current user",
+        ));
+    }
+    if metadata.len() != (AUTH_TOKEN_HEX_LEN + 1) as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "authentication token has an invalid format",
+        ));
+    }
+
+    let mut contents = [0_u8; AUTH_TOKEN_HEX_LEN + 1];
+    file.read_exact(&mut contents)?;
+    if contents[AUTH_TOKEN_HEX_LEN] != b'\n' {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "authentication token has an invalid format",
+        ));
+    }
+    decode_auth_token(&contents[..AUTH_TOKEN_HEX_LEN])
+        .map(AuthToken)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "authentication token has an invalid format",
+            )
+        })
+}
+
+fn encode_auth_token(secret: &[u8; AUTH_TOKEN_BYTES]) -> [u8; AUTH_TOKEN_HEX_LEN + 1] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = [0_u8; AUTH_TOKEN_HEX_LEN + 1];
+    for (index, byte) in secret.iter().copied().enumerate() {
+        encoded[index * 2] = HEX[usize::from(byte >> 4)];
+        encoded[index * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+    }
+    encoded[AUTH_TOKEN_HEX_LEN] = b'\n';
+    encoded
+}
+
 #[derive(Debug, PartialEq)]
 pub enum InstallOutcome {
     /// Claude Code isn't installed; nothing to do.
@@ -394,11 +604,31 @@ pub enum InstallOutcome {
     Error(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DisconnectOutcome {
+    /// One or more Breather handlers were removed from Claude settings.
+    Disconnected,
+    /// Claude settings exist, but no Breather handler is registered.
+    AlreadyDisconnected,
+    /// Claude Code's user settings directory is not present.
+    ClaudeNotFound,
+    /// Settings were unsafe, invalid, ambiguous, or could not be updated.
+    Error(String),
+}
+
 pub fn ensure_hook_installed() -> InstallOutcome {
     let home = match dirs::home_dir() {
         Some(h) => h,
         None => return InstallOutcome::Error("no home dir".into()),
     };
+
+    let token_created =
+        match load_or_create_auth_token_at(&home.join(".breather").join(AUTH_TOKEN_FILE_NAME)) {
+            Ok((_, created)) => created,
+            Err(error) => {
+                return InstallOutcome::Error(format!("local authentication unavailable: {error}"))
+            }
+        };
 
     let claude_dir = home.join(".claude");
     if !claude_dir.exists() {
@@ -413,8 +643,46 @@ pub fn ensure_hook_installed() -> InstallOutcome {
     let settings_path = claude_dir.join("settings.json");
     match register_in_settings(&settings_path, &hook_path) {
         Ok(true) => InstallOutcome::Installed,
+        Ok(false) if token_created => InstallOutcome::Installed,
         Ok(false) => InstallOutcome::AlreadyInstalled,
         Err(e) => InstallOutcome::Error(format!("settings: {}", e)),
+    }
+}
+
+/// Remove only Breather's Claude handlers. The installed script, local
+/// authentication token, preferences, and history are intentionally retained
+/// so reconnecting does not reset the product or its security identity.
+pub fn disconnect_claude() -> DisconnectOutcome {
+    let home = match dirs::home_dir() {
+        Some(home) => home,
+        None => return DisconnectOutcome::Error("no home dir".into()),
+    };
+    disconnect_claude_at(&home)
+}
+
+fn disconnect_claude_at(home: &Path) -> DisconnectOutcome {
+    let claude_dir = home.join(".claude");
+    match fs::symlink_metadata(&claude_dir) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return DisconnectOutcome::Error(
+                "Claude settings directory is not a real directory".into(),
+            )
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return DisconnectOutcome::ClaudeNotFound
+        }
+        Err(error) => {
+            return DisconnectOutcome::Error(format!("inspect Claude settings directory: {error}"))
+        }
+    }
+
+    let settings_path = claude_dir.join("settings.json");
+    let hook_path = home.join(".breather").join("hook.sh");
+    match unregister_from_settings(&settings_path, &hook_path) {
+        Ok(true) => DisconnectOutcome::Disconnected,
+        Ok(false) => DisconnectOutcome::AlreadyDisconnected,
+        Err(error) => DisconnectOutcome::Error(format!("settings: {error}")),
     }
 }
 
@@ -443,6 +711,9 @@ where
                 if bytes != HOOK_SCRIPT.as_bytes()
                     && bytes != LEGACY_HOOK_SCRIPT.as_bytes()
                     && bytes != LEGACY_P0_HOOK_SCRIPT.as_bytes()
+                    && bytes != LEGACY_PRE_AUTH_HOOK_SCRIPT.as_bytes()
+                    && bytes != LEGACY_AUTH_V1_HOOK_SCRIPT.as_bytes()
+                    && bytes != LEGACY_AUTH_V2_HOOK_SCRIPT.as_bytes()
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -556,56 +827,7 @@ where
             None => json!({}),
         };
 
-        let root = settings.as_object().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "settings JSON must be an object",
-            )
-        })?;
-        if let Some(hooks) = root.get("hooks") {
-            let hooks = hooks.as_object().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "settings hooks must be an object",
-                )
-            })?;
-            for (event_name, event) in hooks {
-                let Some(groups) = event.as_array() else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("settings hooks.{event_name} must be an array"),
-                    ));
-                };
-                for group in groups {
-                    if !group.is_object() || group.get("hooks").and_then(Value::as_array).is_none()
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("settings hooks.{event_name} contains an invalid hook group"),
-                        ));
-                    }
-                    let handlers = group["hooks"].as_array().unwrap();
-                    if handlers
-                        .iter()
-                        .any(|handler| !is_valid_hook_handler(handler))
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("settings hooks.{event_name} contains an invalid hook handler"),
-                        ));
-                    }
-                    if handlers
-                        .iter()
-                        .any(|handler| is_ambiguous_breather_hook(handler, &hook_cmd))
-                    {
-                        return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "settings contains a compound Breather hook command that cannot be changed safely",
-                    ));
-                    }
-                }
-            }
-        }
+        validate_settings_for_hook_change(&settings, &hook_cmd)?;
 
         if is_fully_registered(&settings, &hook_cmd) {
             return Ok(false);
@@ -689,6 +911,166 @@ where
 
         Ok(true)
     }
+}
+
+fn unregister_from_settings(settings_path: &Path, hook_path: &Path) -> io::Result<bool> {
+    unregister_from_settings_with_before_replace(settings_path, hook_path, || Ok(()))
+}
+
+fn unregister_from_settings_with_before_replace<F>(
+    settings_path: &Path,
+    hook_path: &Path,
+    before_replace: F,
+) -> io::Result<bool>
+where
+    F: FnOnce() -> io::Result<()>,
+{
+    #[cfg(not(unix))]
+    return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "safe settings changes require Unix openat support",
+    ));
+
+    #[cfg(unix)]
+    {
+        let hook_cmd = hook_path.to_string_lossy().to_string();
+        let settings_dir =
+            AnchoredDir::open(settings_path.parent().unwrap_or_else(|| Path::new(".")))?;
+        let settings_name = entry_name(settings_path)?;
+        recover_interrupted_settings_write(&settings_dir, settings_name)?;
+
+        let (existing, existing_metadata) = match settings_dir.read(settings_name) {
+            Ok(value) => value,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let mut settings = parse_strict_json(&existing).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid settings JSON: {error}"),
+            )
+        })?;
+        validate_settings_for_hook_change(&settings, &hook_cmd)?;
+
+        let mut removed = false;
+        let mut empty_events = Vec::new();
+        {
+            let root = settings.as_object_mut().unwrap();
+            let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+                return Ok(false);
+            };
+
+            for (event_name, event) in hooks.iter_mut() {
+                let groups = event.as_array_mut().unwrap();
+                let mut event_changed = false;
+                groups.retain_mut(|group| {
+                    let handlers = group
+                        .get_mut("hooks")
+                        .and_then(Value::as_array_mut)
+                        .unwrap();
+                    let previous_len = handlers.len();
+                    handlers.retain(|handler| !is_breather_hook(handler, &hook_cmd));
+                    if handlers.len() == previous_len {
+                        return true;
+                    }
+
+                    removed = true;
+                    event_changed = true;
+                    if !handlers.is_empty() {
+                        return true;
+                    }
+
+                    // An empty group that only held Breather plumbing can go.
+                    // Custom group fields belong to the user or another tool,
+                    // so keep those fields together with an empty hooks array.
+                    group.as_object().is_some_and(|object| {
+                        object
+                            .keys()
+                            .any(|key| !matches!(key.as_str(), "matcher" | "hooks"))
+                    })
+                });
+                if event_changed && groups.is_empty() {
+                    empty_events.push(event_name.clone());
+                }
+            }
+            for event_name in empty_events.drain(..) {
+                hooks.remove(&event_name);
+            }
+            if removed && hooks.is_empty() {
+                root.remove("hooks");
+            }
+        }
+
+        if !removed {
+            return Ok(false);
+        }
+
+        let mut text = serde_json::to_vec_pretty(&settings).map_err(io::Error::other)?;
+        text.push(b'\n');
+        replace_settings(
+            &settings_dir,
+            settings_name,
+            Some(&existing),
+            Some(&existing_metadata),
+            &text,
+            before_replace,
+        )?;
+        Ok(true)
+    }
+}
+
+fn validate_settings_for_hook_change(settings: &Value, hook_cmd: &str) -> io::Result<()> {
+    let root = settings.as_object().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "settings JSON must be an object",
+        )
+    })?;
+    let Some(hooks) = root.get("hooks") else {
+        return Ok(());
+    };
+    let hooks = hooks.as_object().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "settings hooks must be an object",
+        )
+    })?;
+    for (event_name, event) in hooks {
+        let Some(groups) = event.as_array() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("settings hooks.{event_name} must be an array"),
+            ));
+        };
+        for group in groups {
+            if !group.is_object() || group.get("hooks").and_then(Value::as_array).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("settings hooks.{event_name} contains an invalid hook group"),
+                ));
+            }
+            let handlers = group["hooks"].as_array().unwrap();
+            if handlers
+                .iter()
+                .any(|handler| !is_valid_hook_handler(handler))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("settings hooks.{event_name} contains an invalid hook handler"),
+                ));
+            }
+            if handlers
+                .iter()
+                .any(|handler| is_ambiguous_breather_hook(handler, hook_cmd))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "settings contains a compound Breather hook command that cannot be changed safely",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_valid_hook_handler(handler: &Value) -> bool {
@@ -1364,6 +1746,312 @@ mod tests {
         d
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn auth_token_is_random_private_and_stable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_dir("auth-token");
+        let token_path = dir.join(AUTH_TOKEN_FILE_NAME);
+        let (first, created) = load_or_create_auth_token_at(&token_path).unwrap();
+        assert!(created);
+
+        let contents = fs::read_to_string(&token_path).unwrap();
+        assert_eq!(contents.len(), 65);
+        assert!(contents.ends_with('\n'));
+        assert!(contents[..64]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+        assert!(first.matches_encoded(contents.trim_end()));
+        assert_eq!(
+            fs::metadata(&token_path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+
+        let (second, created) = load_or_create_auth_token_at(&token_path).unwrap();
+        assert!(!created);
+        assert!(second.matches_encoded(contents.trim_end()));
+        assert_eq!(fs::read_to_string(&token_path).unwrap(), contents);
+    }
+
+    #[test]
+    fn hmac_sha256_matches_the_cross_language_protocol_vector() {
+        let token = AuthToken([0_u8; AUTH_TOKEN_BYTES]);
+        let signature = "fd7adb152c05ef80dccf50a1fa4c05d5a3ec6da95575fc312ae7c5d091836351";
+
+        assert_eq!(token.sign_hmac_hex_for_test(b"abc"), signature);
+        assert!(token.verify_hmac_sha256(b"abc", signature));
+        assert!(!token.verify_hmac_sha256(b"abd", signature));
+        assert!(!token.verify_hmac_sha256(b"abc", &signature.to_uppercase()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_token_rejects_symlink_non_file_permissions_and_contents() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        for kind in ["symlink", "directory", "permissive", "invalid"] {
+            let dir = unique_dir(&format!("auth-token-{kind}"));
+            let token_path = dir.join(AUTH_TOKEN_FILE_NAME);
+            match kind {
+                "symlink" => {
+                    let target = dir.join("outside-token");
+                    fs::write(&target, format!("{}\n", "a1".repeat(32))).unwrap();
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+                    symlink(&target, &token_path).unwrap();
+                }
+                "directory" => fs::create_dir(&token_path).unwrap(),
+                "permissive" => {
+                    fs::write(&token_path, format!("{}\n", "a1".repeat(32))).unwrap();
+                    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                "invalid" => {
+                    fs::write(&token_path, b"private-token-sentinel\n").unwrap();
+                    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            let error = match load_or_create_auth_token_at(&token_path) {
+                Err(error) => error,
+                Ok(_) => panic!("unsafe {kind} authentication token was accepted"),
+            };
+            assert!(!error.to_string().contains("private-token-sentinel"));
+            if kind == "symlink" {
+                assert!(fs::symlink_metadata(&token_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_auth_token_creation_converges_on_one_value() {
+        let dir = unique_dir("auth-token-concurrent");
+        let token_path = dir.join(AUTH_TOKEN_FILE_NAME);
+        let first_path = token_path.clone();
+        let second_path = token_path.clone();
+        let first = std::thread::spawn(move || load_or_create_auth_token_at(&first_path));
+        let second = std::thread::spawn(move || load_or_create_auth_token_at(&second_path));
+        let (first, _) = first.join().unwrap().unwrap();
+        let (second, _) = second.join().unwrap().unwrap();
+        let contents = fs::read_to_string(&token_path).unwrap();
+
+        assert!(first.matches_encoded(contents.trim_end()));
+        assert!(second.matches_encoded(contents.trim_end()));
+    }
+
+    #[test]
+    fn disconnect_removes_only_breather_handlers_and_preserves_local_data() {
+        let home = unique_dir("disconnect-preserve");
+        let claude_dir = home.join(".claude");
+        let breather_dir = home.join(".breather");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&breather_dir).unwrap();
+        let settings = claude_dir.join("settings.json");
+        let hook = breather_dir.join("hook.sh");
+        let token = breather_dir.join(AUTH_TOKEN_FILE_NAME);
+        let state = breather_dir.join("state.json");
+        let hook_bytes = b"#!/bin/bash\n# keep installed for reconnect\n";
+        let token_bytes = format!("{}\n", "a1".repeat(32));
+        let state_bytes = br#"{"history":"keep"}"#;
+        fs::write(&hook, hook_bytes).unwrap();
+        fs::write(&token, &token_bytes).unwrap();
+        fs::write(&state, state_bytes).unwrap();
+
+        let current = hook.to_string_lossy().to_string();
+        let legacy = home
+            .join(".vibe-break")
+            .join("hook.sh")
+            .to_string_lossy()
+            .to_string();
+        let third_party = "/Users/test/third-party/hook.sh";
+        let similar = format!("{current}.backup");
+        fs::write(
+            &settings,
+            serde_json::to_vec_pretty(&json!({
+                "theme": "dark",
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "description": "keep group metadata",
+                        "hooks": [
+                            {"type": "command", "command": current},
+                            {"type": "command", "command": third_party, "keep": true}
+                        ]
+                    }],
+                    "Notification": [{
+                        "matcher": "",
+                        "custom": {"preserve": true},
+                        "hooks": [{"type": "command", "command": legacy}]
+                    }],
+                    "Stop": [{
+                        "matcher": "",
+                        "hooks": [{"type": "command", "command": shell_quote(&current)}]
+                    }],
+                    "UserPromptSubmit": [{
+                        "matcher": "",
+                        "hooks": [{"type": "command", "command": current}]
+                    }],
+                    "PostToolUse": [{
+                        "matcher": "Edit",
+                        "hooks": [{"type": "command", "command": similar}]
+                    }],
+                    "EmptyEvent": []
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(disconnect_claude_at(&home), DisconnectOutcome::Disconnected);
+
+        let saved: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(saved["theme"], "dark");
+        assert_eq!(
+            saved["hooks"]["PreToolUse"][0]["description"],
+            "keep group metadata"
+        );
+        assert_eq!(
+            saved["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            third_party
+        );
+        assert_eq!(saved["hooks"]["PreToolUse"][0]["hooks"][0]["keep"], true);
+        assert_eq!(
+            saved["hooks"]["Notification"][0]["custom"]["preserve"],
+            true
+        );
+        assert!(saved["hooks"]["Notification"][0]["hooks"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(saved["hooks"].get("Stop").is_none());
+        assert!(saved["hooks"].get("UserPromptSubmit").is_none());
+        assert_eq!(
+            saved["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            similar
+        );
+        assert_eq!(saved["hooks"]["EmptyEvent"], json!([]));
+        assert_eq!(fs::read(&hook).unwrap(), hook_bytes);
+        assert_eq!(fs::read_to_string(&token).unwrap(), token_bytes);
+        assert_eq!(fs::read(&state).unwrap(), state_bytes);
+    }
+
+    #[test]
+    fn disconnect_is_idempotent_and_missing_settings_are_unchanged() {
+        let dir = unique_dir("disconnect-idempotent");
+        let settings = dir.join("settings.json");
+        let hook = dir.join(".breather").join("hook.sh");
+        fs::write(
+            &settings,
+            serde_json::to_vec(&json!({
+                "hooks": {"Stop": [{"hooks": [
+                    {"type": "command", "command": hook.to_string_lossy()}
+                ]}]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(unregister_from_settings(&settings, &hook).unwrap());
+        let disconnected = fs::read(&settings).unwrap();
+        assert!(!unregister_from_settings(&settings, &hook).unwrap());
+        assert_eq!(fs::read(&settings).unwrap(), disconnected);
+
+        let missing = dir.join("missing.json");
+        assert!(!unregister_from_settings(&missing, &hook).unwrap());
+        assert!(!missing.exists());
+
+        let home = unique_dir("disconnect-outcomes");
+        assert_eq!(
+            disconnect_claude_at(&home),
+            DisconnectOutcome::ClaudeNotFound
+        );
+        fs::create_dir(home.join(".claude")).unwrap();
+        assert_eq!(
+            disconnect_claude_at(&home),
+            DisconnectOutcome::AlreadyDisconnected
+        );
+    }
+
+    #[test]
+    fn disconnect_rejects_invalid_or_ambiguous_settings_without_changing_bytes() {
+        for (label, bytes) in [
+            ("invalid", b"not json".to_vec()),
+            (
+                "ambiguous",
+                serde_json::to_vec(&json!({
+                    "hooks": {"Stop": [{"hooks": [{
+                        "type": "command",
+                        "command": "/tmp/.breather/hook.sh && /usr/bin/other"
+                    }]}]}
+                }))
+                .unwrap(),
+            ),
+        ] {
+            let dir = unique_dir(&format!("disconnect-{label}"));
+            let settings = dir.join("settings.json");
+            let hook = dir.join(".breather").join("hook.sh");
+            let bytes = if label == "ambiguous" {
+                String::from_utf8(bytes)
+                    .unwrap()
+                    .replace("/tmp/.breather/hook.sh", &hook.to_string_lossy())
+                    .into_bytes()
+            } else {
+                bytes
+            };
+            fs::write(&settings, &bytes).unwrap();
+
+            assert!(unregister_from_settings(&settings, &hook).is_err());
+            assert_eq!(fs::read(&settings).unwrap(), bytes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnect_rejects_settings_symlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = unique_dir("disconnect-symlink");
+        let target = dir.join("real-settings.json");
+        let settings = dir.join("settings.json");
+        let hook = dir.join(".breather").join("hook.sh");
+        let original = br#"{"theme":"keep"}"#;
+        fs::write(&target, original).unwrap();
+        symlink(&target, &settings).unwrap();
+
+        assert!(unregister_from_settings(&settings, &hook).is_err());
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert!(fs::symlink_metadata(&settings)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn concurrent_settings_change_aborts_disconnect() {
+        let dir = unique_dir("disconnect-concurrent");
+        let settings = dir.join("settings.json");
+        let hook = dir.join(".breather").join("hook.sh");
+        let original = serde_json::to_vec(&json!({
+            "hooks": {"Stop": [{"hooks": [
+                {"type": "command", "command": hook.to_string_lossy()}
+            ]}]}
+        }))
+        .unwrap();
+        let concurrent = br#"{"theme":"changed-by-another-process"}"#;
+        fs::write(&settings, original).unwrap();
+
+        let result = unregister_from_settings_with_before_replace(&settings, &hook, || {
+            fs::write(&settings, concurrent)
+        });
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&settings).unwrap(), concurrent);
+    }
+
     #[test]
     fn installs_into_empty_settings() {
         let dir = unique_dir("empty");
@@ -1687,6 +2375,9 @@ mod tests {
         for (label, legacy) in [
             ("original", LEGACY_HOOK_SCRIPT),
             ("p0", LEGACY_P0_HOOK_SCRIPT),
+            ("pre-auth", LEGACY_PRE_AUTH_HOOK_SCRIPT),
+            ("auth-v1", LEGACY_AUTH_V1_HOOK_SCRIPT),
+            ("auth-v2", LEGACY_AUTH_V2_HOOK_SCRIPT),
         ] {
             let dir = unique_dir(&format!("legacy-script-{label}"));
             let hook = dir.join("hook.sh");

@@ -21,39 +21,44 @@ out of your way.
   <img src="docs/screenshot-tired.png" width="220" alt="Tired: sleepy cat">
 </p>
 
-> **Development status — unreleased:** The explicit Start step,
+> **Development status - 0.2.0 in development, not yet released:** The explicit Start step,
 > dual Claude hooks, and global active-time model described below are
-> implemented in the current development snapshot. The downloadable
-> v0.1.0 release does not contain these changes yet.
+> implemented in the current development snapshot. The downloadable public
+> v0.1.0 release does not contain these changes yet. See [STATUS.md](STATUS.md)
+> before testing a build.
 
 ---
 
 ## Requirements
 
-macOS 10.15 (Catalina) or later. Claude Code must be installed
-for the hook to do anything; if it isn't, Breather will still run,
-it'll just have nothing to listen to.
+Intel Macs require macOS 10.15 Catalina or later. Apple silicon Macs
+require macOS 11 Big Sur or later. Claude Code must be installed for the
+Hook to do anything; if it isn't, Breather will still run, but it will have
+nothing to listen to.
 
 ## Install
 
-1. Download the latest `Breather_*.dmg` from [Releases](https://github.com/zly1203/Breather/releases).
+1. After 0.2.0 is published, download its signed universal
+   `Breather_*.dmg` from [Releases](https://github.com/zly1203/Breather/releases).
 2. Open it and drag **Breather** to `/Applications`.
-3. Paste this once in Terminal (it clears the "unidentified developer" quarantine flag that macOS adds to downloaded apps):
-
-   ```
-   xattr -cr /Applications/Breather.app
-   ```
-
-4. Launch Breather from Applications. It safely installs exactly one
+3. Launch Breather from Applications. It safely installs exactly one
    UserPromptSubmit hook and one Stop hook while preserving other Claude
    hooks. Running Claude Code sessions pick up the change automatically.
-5. Wait for **Ready to monitor**, choose the reminder sensitivity, then
+4. Wait for **Ready to monitor**, choose the reminder sensitivity, then
    click **Start monitoring**. Events are acknowledged but not recorded
    before Start.
 
+Do not bypass Gatekeeper with `xattr -cr`. Unsigned workflow artifacts are
+for internal testing, not public installation. The public v0.1.0 download is
+an older implementation; 0.2.0 remains unreleased until its signed candidate
+passes the [release checklist](RELEASE.md).
+
 After the first Start, Breather resumes monitoring automatically on later
-launches. The header says **Monitoring · Active** while Claude is working
-and **Monitoring · Waiting** between turns.
+launches unless you explicitly paused or disconnected it. The header says
+**Monitoring** while enabled, whether Claude is working or between turns,
+and **Paused** after you pause. **Help** contains Pause/Resume, notification testing, Claude
+repair/disconnect, launch-at-login, private diagnostics export, and separate
+history deletion controls.
 
 ### If you don't see the confirmation notification
 
@@ -63,17 +68,13 @@ apps. Open **System Settings → Notifications**, scroll to
 
 ## Uninstall
 
-1. Drag `Breather.app` from Applications to the Trash.
-2. If you installed the CLI from a local package, run `breather uninstall`.
-   It removes only Breather's Hook and keeps your history.
-
-Without the CLI, delete only `~/.breather/hook.sh`, then edit
-`~/.claude/settings.json` and remove only Hook handlers whose `command`
-points to that file. Leave other handlers in the same group untouched.
-This keeps `~/.breather/state.json`, which contains your history.
-
-Delete `~/.breather/state.json` separately only if you also want to erase
-your history.
+Use **Help → Disconnect Claude** before dragging the app to the Trash. It
+removes only Breather's Hooks and keeps unrelated Claude settings and local
+history. The disconnected state survives restart; only an explicit reconnect
+installs the Hooks again. History deletion is a separate action. If the app was
+already removed, reinstall the same signed build and disconnect first; source
+developers may instead run the repository's local CLI. See
+[SUPPORT.md](SUPPORT.md) for safe recovery and removal paths.
 
 ---
 
@@ -83,9 +84,14 @@ your history.
 |:---:|:---:|:---:|
 | Not working | Focused | Time to rest |
 
-The slider tunes how sensitive Breather is. **Less** means it stays
-quiet longer; **More** means it'll notice fatigue sooner. Changes apply
-to the current work period as soon as the UI says **Applied now**.
+The **Remind me** slider tunes how sensitive Breather is. **Less often**
+means it stays quiet longer; **More often** means it'll notice fatigue sooner.
+Changes save automatically, with a brief **Updated** confirmation. A failed
+adjustment returns to the previous setting. Adjusting the slider while paused
+does not restart monitoring; the new level applies when you resume.
+
+A matching plug illustration appears when setup or local storage needs
+attention. It is an actionable status, not a fourth fatigue level.
 
 Under the hood, Breather tracks five dimensions of fatigue: session
 length, today's total, prompting pace, break debt, and time of day.
@@ -95,13 +101,24 @@ interrupt you.
 
 If you use several Claude windows or projects, Breather still sees one
 person doing one body of work. Overlapping work time is counted once,
-while every prompt you deliberately send still counts as an interaction.
+while accepted submission events count as interactions.
 A pause of five minutes gives your continuous-fatigue score a reset;
 thirty minutes closes the work block in history.
 
+These are estimates of observed Claude activity, not measurements of human
+attention or medical fatigue. Newer Claude versions can also emit submission
+events for automatic work. Long autonomous runs, interruptions, and work while
+away need further compatibility validation before a public candidate is ready.
+Codex support is planned next; the current build does not record Codex sessions.
+
 Breather does not read your prompts, replies, project paths, or transcripts.
 The hooks send only the event type and short one-way identifiers used locally
-to pair a submitted prompt with its completion.
+to pair a submitted prompt with its completion. Each local request is signed
+with a short-lived proof; the private installation secret is never sent to the
+HTTP listener.
+
+There is no account, advertising, remote analytics, crash upload, or session
+replay in the 0.2.0 candidate. Read the full [privacy notice](PRIVACY.md).
 
 ---
 
@@ -115,6 +132,11 @@ question? [Open an issue](https://github.com/zly1203/Breather/issues).
 - [Origin story](./CONTEXT.md): why this exists
 - [Product requirements](./PRD.md): the thinking behind the design
 - [Development status](./STATUS.md): what is implemented and what remains
+- [Privacy](./PRIVACY.md): what stays local and what diagnostics exclude
+- [Support](./SUPPORT.md): troubleshooting, repair, and safe removal
+- [Security](./SECURITY.md): private vulnerability reporting
+- [Release guide](./RELEASE.md): maintainer gates and rollback
+- [Changelog](./CHANGELOG.md): user-visible changes by version
 
 ## License
 

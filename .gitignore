@@ -20,6 +20,15 @@ src-tauri/gen/
 .env
 .env.*
 !.env.example
+*.cer
+*.key
+*.p12
+*.pem
+*.provisionprofile
+
+# Local release candidates
+*.dmg
+release-artifacts/
 
 # Local state / backups
 *.bak
