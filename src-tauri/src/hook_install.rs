@@ -709,7 +709,11 @@ where
 }
 
 /// Share the audited file-replacement path without sharing provider settings.
-pub(crate) fn write_managed_hook_script(hook_path: &Path, script: &str) -> io::Result<()> {
+pub(crate) fn write_managed_hook_script(
+    hook_path: &Path,
+    script: &str,
+    legacy_scripts: &[&str],
+) -> io::Result<()> {
     #[cfg(unix)]
     {
         let directory =
@@ -723,7 +727,7 @@ pub(crate) fn write_managed_hook_script(hook_path: &Path, script: &str) -> io::R
             }
         }
     }
-    write_managed_hook_script_with_after_open(hook_path, script, &[], || Ok(()))
+    write_managed_hook_script_with_after_open(hook_path, script, legacy_scripts, || Ok(()))
 }
 
 fn write_managed_hook_script_with_after_open<F>(

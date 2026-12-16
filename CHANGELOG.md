@@ -50,6 +50,9 @@ not development snapshots.
 
 ### Fixed
 
+- Codex event parsing now preserves invalid-character boundaries consistently
+  across macOS versions instead of silently normalizing malformed identifiers.
+  Known older Breather hook scripts upgrade safely without replacing user edits.
 - Pause and Disconnect invalidate queued fatigue and summary notifications,
   including a quick Pause/Resume and a failed preference save. History deletion
   cancels reminders queued from the deleted activity. Notifications already

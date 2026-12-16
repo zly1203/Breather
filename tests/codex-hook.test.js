@@ -137,17 +137,28 @@ for (const [name, input, knownEvent] of [
   ["control character identity", payload("Stop", { session_id: "one\ntwo" }), "Stop"],
   ["trailing newline identity", payload("Stop", { session_id: "one\n" }), "Stop"],
   ["trailing newline event", payload("Stop\n")],
-  ["NUL identity", payload("Stop", { session_id: "one\u0000two" })],
+  ["NUL identity", payload("Stop", { session_id: "one\u0000two" }), "Stop"],
+  ["NUL turn identity", payload("Stop", { turn_id: "one\u0000two" }), "Stop"],
+  ["NUL event", payload("St\u0000op")],
+  ["literal NUL input", payload("Stop").replace("private-session", "private\u0000-session")],
   ["shell-like identity", payload("Stop", { session_id: "$(touch /tmp/never-run)" }), "Stop"],
   ["oversized input", " ".repeat(1048577)],
 ]) {
   test(`Codex rejects ${name} without a request or user-visible error`, () => {
     const result = run(input);
-    assertNeutral(result, knownEvent);
     assert.equal(result.body, null);
     assert.equal(result.args, null);
+    assertNeutral(result, knownEvent);
   });
 }
+
+test("Codex discards private NUL-containing content without changing valid metadata", () => {
+  const result = run(payload("Stop", { prompt: "private\u0000content", cwd: "private\u0000path" }));
+  assertNeutral(result, "Stop");
+  assert.equal(JSON.parse(result.body).source_id,
+    digest(`breather-codex-session-v3\0${token}\0private-session-sentinel`));
+  assert.doesNotMatch(result.body, /private|prompt|cwd/);
+});
 
 for (const [name, options] of [
   ["missing token", { tokenKind: "missing" }],

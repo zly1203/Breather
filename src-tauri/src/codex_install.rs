@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::os::unix::fs::MetadataExt;
 
 const HOOK_SCRIPT: &str = include_str!("../../hook/codex.sh");
+const LEGACY_V3_HOOK_SCRIPT: &str = include_str!("../../hook/codex.legacy-v3.sh");
 const EVENTS: [&str; 4] = ["UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,7 +74,7 @@ fn ensure_hook_installed_at(home: &Path, codex_home: &Path) -> InstallOutcome {
         }
         let (_, token_created) =
             load_or_create_auth_token_at(&home.join(".breather").join(AUTH_TOKEN_FILE_NAME))?;
-        write_managed_hook_script(&hook_path, HOOK_SCRIPT)?;
+        write_managed_hook_script(&hook_path, HOOK_SCRIPT, &[LEGACY_V3_HOOK_SCRIPT])?;
         let changed = update_hooks(&codex_home.join("hooks.json"), &hook_path, true, || Ok(()))?;
         Ok::<bool, io::Error>(changed || token_created)
     })();
@@ -390,6 +391,57 @@ mod tests {
             fs::read_dir(fixture.0.join(".breather")).unwrap().count(),
             2
         );
+        assert!(!fixture.codex().join("config.toml").exists());
+    }
+
+    #[test]
+    fn upgrades_exact_legacy_script_without_changing_settings_or_credentials() {
+        let fixture = Fixture::new();
+        assert_eq!(fixture.install(), InstallOutcome::Installed);
+        let hooks = fs::read(fixture.config()).unwrap();
+        let token_path = fixture.0.join(".breather/auth-token");
+        let token = fs::read(&token_path).unwrap();
+        let user_config = fixture.codex().join("config.toml");
+        let user_config_bytes = b"# User-owned configuration must remain unchanged.\n";
+        fs::write(&user_config, user_config_bytes).unwrap();
+        fs::write(fixture.hook(), LEGACY_V3_HOOK_SCRIPT).unwrap();
+
+        // Registration was already correct; only the recognized script changes.
+        assert_eq!(fixture.install(), InstallOutcome::AlreadyInstalled);
+        assert_eq!(fs::read_to_string(fixture.hook()).unwrap(), HOOK_SCRIPT);
+        assert_eq!(
+            fs::metadata(fixture.hook()).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(fs::read_dir(fixture.0.join(".breather"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("codex.sh.bak.")
+                && fs::read(entry.path()).unwrap() == LEGACY_V3_HOOK_SCRIPT.as_bytes()));
+        assert_eq!(fs::read(fixture.config()).unwrap(), hooks);
+        assert_eq!(fs::read(&token_path).unwrap(), token);
+        assert_eq!(fs::read(&user_config).unwrap(), user_config_bytes);
+        assert_eq!(fixture.install(), InstallOutcome::AlreadyInstalled);
+        assert_eq!(fs::read(fixture.config()).unwrap(), hooks);
+    }
+
+    #[test]
+    fn preserves_customized_legacy_script_without_changing_registration() {
+        let fixture = Fixture::new();
+        assert_eq!(fixture.install(), InstallOutcome::Installed);
+        let hooks = fs::read(fixture.config()).unwrap();
+        let token_path = fixture.0.join(".breather/auth-token");
+        let token = fs::read(&token_path).unwrap();
+        let customized = format!("{LEGACY_V3_HOOK_SCRIPT}\n");
+        fs::write(fixture.hook(), &customized).unwrap();
+
+        assert!(matches!(fixture.install(), InstallOutcome::Error(_)));
+        assert_eq!(fs::read_to_string(fixture.hook()).unwrap(), customized);
+        assert_eq!(fs::read(fixture.config()).unwrap(), hooks);
+        assert_eq!(fs::read(&token_path).unwrap(), token);
         assert!(!fixture.codex().join("config.toml").exists());
     }
 

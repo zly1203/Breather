@@ -4,28 +4,36 @@
 # Codex must explicitly trust the command before it can run.
 exec 2>/dev/null
 
-# A pathological input must not consume unbounded memory. Normal hook payloads
-# are short; private fields are discarded in this short-lived process.
-PAYLOAD=$(/usr/bin/head -c 1048577) || exit 0
-[ "${#PAYLOAD}" -le 1048576 ] || exit 0
-[[ "$PAYLOAD" =~ ^[[:space:]]*\{ ]] || exit 0
+# Parse and validate bytes before any Bash substitution can remove NULs or
+# trailing newlines. JSON::PP is part of the same system Perl used by the signer;
+# this avoids macOS-version differences in plutil's raw string extraction.
+set -o pipefail
+METADATA=$(/usr/bin/head -c 1048577 \
+  | /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/perl -MJSON::PP -e '
+      use strict;
+      use warnings;
+      local $/;
+      my $input = <STDIN>;
+      defined($input) && length($input) <= 1048576 && index($input, "\0") < 0 or exit 1;
+      my $payload = eval { JSON::PP->new->utf8->decode($input) };
+      ref($payload) eq "HASH" or exit 1;
+      sub identifier {
+        # Encoding preserves the JSON string/number distinction. Only complete
+        # ASCII string values may leave this parser; private fields never do.
+        my $encoded = JSON::PP->new->utf8->allow_nonref->encode($_[0]);
+        return $encoded =~ /\A"([A-Za-z0-9_.:-]{1,256})"\z/ ? $1 : undef;
+      }
+      my $event = identifier($payload->{hook_event_name});
+      defined($event) && $event =~ /\A(?:UserPromptSubmit|Stop|Interrupt|SessionEnd)\z/ or exit 1;
+      print "$event\n";
+      my $session = identifier($payload->{session_id});
+      defined($session) or exit 0;
+      my $turn = $event eq "SessionEnd" ? "" : identifier($payload->{turn_id});
+      defined($turn) or exit 0;
+      print "$session\n$turn";
+    ') || exit 0
 
-extract_string() {
-  printf '%s' "$PAYLOAD" \
-    | /usr/bin/plutil -extract "$1" raw -expect string -n -o - - 2>/dev/null
-  local result=$?
-  # The marker prevents command substitution from removing trailing newlines
-  # before ID validation; malformed IDs must not become another valid ID.
-  printf '.'
-  return "$result"
-}
-
-EVENT=$(extract_string hook_event_name) || exit 0
-EVENT=${EVENT%.}
-case "$EVENT" in
-  UserPromptSubmit|Stop|Interrupt|SessionEnd) ;;
-  *) exit 0 ;;
-esac
+EVENT=${METADATA%%$'\n'*}
 # Codex expects JSON from Stop hooks on exit 0. An empty object is neutral:
 # no context, request to block, or user-visible diagnostic is returned.
 # Install the trap before validating other fields so all known Stop failures
@@ -33,13 +41,14 @@ esac
 if [ "$EVENT" = "Stop" ]; then
   trap 'printf "{}\n"' EXIT
 fi
-SESSION_ID=$(extract_string session_id) || exit 0
-SESSION_ID=${SESSION_ID%.}
+[[ "$METADATA" == *$'\n'* ]] || exit 0
+IDENTITY=${METADATA#*$'\n'}
+SESSION_ID=${IDENTITY%%$'\n'*}
 if [ "$EVENT" = "SessionEnd" ]; then
   TURN_ID=""
 else
-  TURN_ID=$(extract_string turn_id) || exit 0
-  TURN_ID=${TURN_ID%.}
+  [[ "$IDENTITY" == *$'\n'* ]] || exit 0
+  TURN_ID=${IDENTITY#*$'\n'}
 fi
 
 # Only the fixed metadata fields enter the signer. The secret is read directly

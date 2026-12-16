@@ -207,6 +207,20 @@ for the dated competitive and evidence review.
 - Review found no actionable defect in the scoped dependency/runner patch.
   No UI, fatigue rules, reminder text, provider settings, or installed app was
   changed. No Claude invocation, live hook test, merge, or release was performed.
+- The follow-up hosted run passed both dependency gates and all Rust checks,
+  then exposed a macOS-dependent NUL-character hook test. The adapter now parses
+  and validates bounded raw JSON bytes before Bash substitution, so malformed
+  IDs cannot silently become another valid ID. It uses core JSON::PP with
+  explicit scalar-encoding support for older system Perl versions; private
+  content is still discarded and known Stop failures still return neutral JSON.
+- Added four hook regressions and two isolated migration tests. Exact prior
+  Breather scripts upgrade with a backup; customized scripts are not overwritten,
+  and user configuration, registration, and credentials remain unchanged.
+  Final local tests: 199 Rust unit tests, 5 JSON security regressions, and
+  199 Node tests passed (403 total), with strict Clippy, formatting, and
+  repository policy checks passing. The final Apple-silicon Tauri debug build
+  passed with `--no-bundle`. Independent review found no remaining
+  actionable issue in the parser and migration changes.
 - Hosted verification must be green on the current head of
   [draft PR #1](https://github.com/zly1203/Breather/pull/1/checks) before merge;
   local results alone do not establish hosted success or release readiness.
