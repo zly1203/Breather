@@ -16,7 +16,8 @@ concurrency:
 jobs:
   test:
     name: Test and lint
-    runs-on: macos-15
+    # Use the supported Intel pool; macos-15 targets the capacity-limited arm64 pool.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

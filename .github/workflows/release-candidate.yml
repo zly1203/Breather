@@ -28,7 +28,8 @@ concurrency:
 jobs:
   build:
     name: Universal macOS candidate
-    runs-on: macos-15
+    # Match CI's supported Intel pool; both universal targets are built below.
+    runs-on: macos-15-intel
     environment:
       name: macos-release
     timeout-minutes: 45

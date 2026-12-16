@@ -1,6 +1,6 @@
 # Development status
 
-- Snapshot: 2026-12-14
+- Snapshot: 2026-12-16
 - Release state: 0.2.0 development candidate; public-release acceptance incomplete
 - Declared package, Cargo, lockfile, and Tauri versions: 0.2.0
 
@@ -175,12 +175,42 @@ for the dated competitive and evidence review.
   a finished build. Evidence: [hosted advisory job](https://github.com/zly1203/Breather/actions/runs/49294184332/job/151669103079).
   The hosted macOS test job was still queued when this checkpoint was recorded.
 
+## CI repair on 2026-12-16
+
+- The December 14 hosted test never started: GitHub could not allocate an
+  arm64 Mac. CI and the manual universal candidate workflow now select the
+  supported `macos-15-intel` pool. No test, audit, or release gate was removed.
+- Enabled repository dependency alerts and Dependency graph through GitHub's
+  documented API; the dependency comparison endpoint now responds successfully.
+  Automatic dependency-update PRs were not enabled.
+- Updated the affected locked dependencies: cookie 0.18.4, plist 1.10.0 /
+  quick-xml 0.41.0, rust_decimal 1.43.0 (removes the old rkyv dependency),
+  tauri-winrt-notification 0.7.3 (removes its old XML parser), serde_json 1.0.157,
+  and url 2.5.9. Required supporting updates are rand 0.8.8 and form_urlencoded
+  1.2.3. The direct JSON dependency now requires the fixed minimum version.
+- cargo-audit 0.22.2 with the December 15 RustSec database reports **0 blocking
+  vulnerabilities**, down from 10 matches. It still reports 19 informational
+  warnings (unmaintained/unsound); these are not suppressed, resolved, or a
+  blanket acceptance of risk. They remain a maintenance/release review item.
+- Local verification: 197 existing Rust tests, 5 new bounded JSON security
+  regressions, and 195 Node tests passed (397 total). npm audit reports zero
+  vulnerabilities. The new tests cover nested private-token inputs, escaped
+  aliases, depth limits, UTF-8 errors, and legitimate JSON controls.
+  Strict all-target/all-feature Clippy, formatting, repository policy, and
+  Apple-silicon debug compilation passed with the compatible local SDK.
+- Review found no actionable defect in the scoped dependency/runner patch.
+  No UI, fatigue rules, reminder text, provider settings, or installed app was
+  changed. No Claude invocation, live hook test, merge, or release was performed.
+- Hosted verification must be green on the current head of
+  [draft PR #1](https://github.com/zly1203/Breather/pull/1/checks) before merge;
+  local results alone do not establish hosted success or release readiness.
+
 ## Close-out sequence and acceptance criteria
 
 1. **Current implementation checkpoint:** the December fixes and checks above
    are complete. Preserve this checkpoint; do not confuse an earlier
    installed app or old test count with this snapshot.
-2. **Codex-first acceptance:** address the dependency-advisory gate first, then
+2. **Codex-first acceptance:** confirm the repaired hosted checks pass, then
    perform native acceptance with the user. Do not
    launch Claude, change its live settings, or require it for testing. Preserve
    its existing compatibility code; mixed-provider live acceptance is deferred.
@@ -206,7 +236,7 @@ for the dated competitive and evidence review.
    voluntary feedback and explicitly shared diagnostics; do not add accounts
    or remote analytics just to run the beta. Publish only after blockers close.
 
-The next product task is the dependency gate, followed by step 2's live Codex
+The next product task after green hosted checks is step 2's live Codex
 acceptance. Do not add unrelated features before this loop
 is working and testable. Completing step 1 alone is not public-release readiness.
 

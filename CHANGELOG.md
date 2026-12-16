@@ -42,8 +42,8 @@ not development snapshots.
 - Maintainer CI uses Node 24; the fallback developer CLI requires Node 22+.
 - Test discovery is limited to the test directory so concurrent Cargo builds
   cannot make Node discover disappearing native build artifacts.
-- Hosted checks use an available macOS runner and an advisory parser compatible
-  with the current database. Existing dependency alerts remain release blockers.
+- Hosted checks use the supported Intel macOS runner pool and an advisory
+  parser compatible with the current database. All existing checks remain.
 - Claude integration now uses one UserPromptSubmit and one Stop hook.
 - Five minutes of complete inactivity restores continuous fatigue while thirty
   minutes closes the work block in history.
@@ -57,6 +57,9 @@ not development snapshots.
 
 ### Security
 
+- Updated vulnerable Rust dependencies and added bounded JSON parser regressions;
+  the locked dependency audit no longer reports the ten blocking matches.
+  Informational maintenance warnings remain tracked in STATUS.md.
 - Hook payloads exclude prompts, responses, paths, and transcripts.
 - Local request authentication and allowlisted diagnostics protect activity
   signals and support reports.
