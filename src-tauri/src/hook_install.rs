@@ -637,7 +637,7 @@ pub fn ensure_hook_installed() -> InstallOutcome {
 
     let hook_path = home.join(".breather").join("hook.sh");
     if let Err(e) = write_hook_script(&hook_path) {
-        return InstallOutcome::Error(format!("write hook: {}", e));
+        return InstallOutcome::Error(format!("write hook: {e}"));
     }
 
     let settings_path = claude_dir.join("settings.json");
@@ -645,7 +645,7 @@ pub fn ensure_hook_installed() -> InstallOutcome {
         Ok(true) => InstallOutcome::Installed,
         Ok(false) if token_created => InstallOutcome::Installed,
         Ok(false) => InstallOutcome::AlreadyInstalled,
-        Err(e) => InstallOutcome::Error(format!("settings: {}", e)),
+        Err(e) => InstallOutcome::Error(format!("settings: {e}")),
     }
 }
 
@@ -1783,7 +1783,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let d = std::env::temp_dir().join(format!("breather-hook-{}-{}", label, nanos));
+        let d = std::env::temp_dir().join(format!("breather-hook-{label}-{nanos}"));
         fs::create_dir_all(&d).ok();
         d
     }

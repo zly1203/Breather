@@ -217,18 +217,10 @@ mod tests {
         for sev in all_severities() {
             for reason in all_reasons() {
                 let msg = get_reminder(&sev, &reason);
-                assert!(
-                    !msg.is_empty(),
-                    "empty message for {:?} / {:?}",
-                    sev,
-                    reason
-                );
+                assert!(!msg.is_empty(), "empty message for {sev:?} / {reason:?}");
                 assert!(
                     msg.len() > 10,
-                    "suspiciously short message for {:?} / {:?}: {}",
-                    sev,
-                    reason,
-                    msg
+                    "suspiciously short message for {sev:?} / {reason:?}: {msg}"
                 );
             }
         }
@@ -243,10 +235,7 @@ mod tests {
                     let msg = get_reminder(&sev, &reason);
                     assert!(
                         !msg.contains('\u{2014}'),
-                        "em dash found in {:?} / {:?}: {}",
-                        sev,
-                        reason,
-                        msg
+                        "em dash found in {sev:?} / {reason:?}: {msg}"
                     );
                 }
             }

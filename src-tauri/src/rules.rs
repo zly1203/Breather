@@ -503,9 +503,7 @@ mod tests {
             let t = threshold_from_intensity(i);
             assert!(
                 t <= prev + 0.001,
-                "threshold should not increase as intensity rises: {} at {}",
-                t,
-                i
+                "threshold should not increase as intensity rises: {t} at {i}"
             );
             prev = t;
         }

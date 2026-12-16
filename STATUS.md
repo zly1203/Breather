@@ -183,6 +183,12 @@ for the dated competitive and evidence review.
 - Enabled repository dependency alerts and Dependency graph through GitHub's
   documented API; the dependency comparison endpoint now responds successfully.
   Automatic dependency-update PRs were not enabled.
+- The first repaired hosted run passed both dependency checks and obtained a
+  Mac, then exposed 15 older Clippy string-formatting findings. Formatting-only
+  fixes preserve rendered text. Local development and both workflows now share
+  `rust-toolchain.toml` (Rust 1.88.0), preventing the previous 1.94/1.88 mismatch.
+  All 397 tests, strict Clippy, formatting, and debug compilation were rerun
+  successfully with the pinned toolchain before the follow-up push.
 - Updated the affected locked dependencies: cookie 0.18.4, plist 1.10.0 /
   quick-xml 0.41.0, rust_decimal 1.43.0 (removes the old rkyv dependency),
   tauri-winrt-notification 0.7.3 (removes its old XML parser), serde_json 1.0.157,

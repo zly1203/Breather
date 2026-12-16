@@ -26,9 +26,8 @@ jobs:
           node-version: 24
           cache: npm
       - name: Install pinned Rust toolchain
-        run: |
-          rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
-          rustup default 1.88.0
+        # rust-toolchain.toml is shared with local development.
+        run: rustup show active-toolchain
 
       - name: Install locked Node dependencies
         run: npm ci

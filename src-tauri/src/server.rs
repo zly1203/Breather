@@ -185,7 +185,7 @@ pub async fn start_server(
     let listener = match listener.and_then(tokio::net::TcpListener::from_std) {
         Ok(listener) => listener,
         Err(e) => {
-            log::error!("Cannot bind port 17422: {}", e);
+            log::error!("Cannot bind port 17422: {e}");
             send_notification(
                 &app_handle,
                 "Breather",
@@ -553,7 +553,7 @@ fn send_notification_now(app: &AppHandle, title: &str, body: &str) {
             .send();
         match result {
             Ok(mac_notification_sys::NotificationResponse::Click) => {
-                log::info!("notification clicked: {}", title);
+                log::info!("notification clicked: {title}");
                 let for_main = app.clone();
                 let _ = app.run_on_main_thread(move || {
                     if let Some(w) = for_main.get_webview_window("main") {
@@ -562,8 +562,8 @@ fn send_notification_now(app: &AppHandle, title: &str, body: &str) {
                     }
                 });
             }
-            Ok(_) => log::info!("notification dismissed: {}", title),
-            Err(e) => log::error!("notification failed: {}: {}", title, e),
+            Ok(_) => log::info!("notification dismissed: {title}"),
+            Err(e) => log::error!("notification failed: {title}: {e}"),
         }
     }
 
@@ -582,7 +582,7 @@ fn send_notification_now(app: &AppHandle, title: &str, body: &str) {
 #[cfg(target_os = "macos")]
 pub fn init_macos_notifications(bundle_id: &str) {
     if let Err(e) = mac_notification_sys::set_application(bundle_id) {
-        log::warn!("set_application failed: {}", e);
+        log::warn!("set_application failed: {e}");
     }
 }
 
@@ -592,14 +592,14 @@ pub fn format_duration(minutes: u32) -> String {
         return "<1m".to_string();
     }
     if minutes < 60 {
-        return format!("{}m", minutes);
+        return format!("{minutes}m");
     }
     let h = minutes / 60;
     let m = minutes % 60;
     if m == 0 {
-        format!("{}h", h)
+        format!("{h}h")
     } else {
-        format!("{}h {}m", h, m)
+        format!("{h}h {m}m")
     }
 }
 

@@ -41,13 +41,8 @@ jobs:
           cache: npm
       - name: Install pinned Rust toolchain and universal targets
         run: |
-          rustup toolchain install 1.88.0 \
-            --profile minimal \
-            --component rustfmt \
-            --component clippy \
-            --target aarch64-apple-darwin \
-            --target x86_64-apple-darwin
-          rustup default 1.88.0
+          rustup show active-toolchain
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Install locked dependencies
         run: npm ci
