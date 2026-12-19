@@ -4,63 +4,132 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Breather</title>
-  <link rel="stylesheet" href="style.css?v=12">
+  <link rel="stylesheet" href="style.css?v=21">
 </head>
 <body>
   <div class="container">
+    <button type="button" class="help-trigger" id="open-support" aria-label="Open help and diagnostics">
+      Help
+    </button>
 
-    <header>
-      <div class="character-group">
-        <div class="blob-container" id="blob-container">
-          <img src="cup.png" alt="" class="blob-img blob-calm" draggable="false">
+    <div class="dashboard-view" id="dashboard-view">
+      <header>
+        <div class="character-group">
+          <div class="blob-container" id="blob-container">
+            <img src="cup.png" alt="" class="blob-img blob-calm" draggable="false">
+          </div>
+          <p class="monitoring-status" id="monitoring-status" data-tone="checking" aria-live="polite">
+            Connecting to Codex…
+          </p>
         </div>
-        <p class="status-text" id="brain-status"></p>
-        <p class="empty-hint" id="no-session">Start coding. I'll be here.</p>
-      </div>
-    </header>
+      </header>
 
-    <section class="activity-card" id="activity-card">
-      <div class="activity-row" id="today-row">
-        <span class="activity-label">Today</span>
-        <span class="activity-value" id="today-value">—</span>
+      <section class="activity-card" id="activity-card">
+        <div class="activity-row">
+          <span class="activity-label">Today</span>
+          <span class="activity-value" id="today-value">—</span>
+        </div>
+        <div class="activity-row">
+          <span class="activity-label">This session</span>
+          <span class="activity-value" id="session-value">—</span>
+        </div>
+        <div class="activity-row">
+          <span class="activity-label">Session interactions</span>
+          <span class="activity-value" id="interactions-value">—</span>
+        </div>
+      </section>
+
+      <section class="intensity-group" id="intensity-group">
+        <div class="intensity-row">
+          <label class="intensity-label" for="intensity-slider">Remind me</label>
+          <span class="intensity-save-status" id="intensity-save-status" data-tone="neutral" aria-live="polite">
+            Loading…
+          </span>
+        </div>
+        <div class="slider-track-container">
+          <input
+            type="range"
+            id="intensity-slider"
+            min="1"
+            max="100"
+            value="50"
+            step="1"
+            class="slider"
+            aria-describedby="intensity-save-status"
+            disabled
+          >
+        </div>
+        <div class="slider-anchors">
+          <span>Less often</span>
+          <span>More often</span>
+        </div>
+      </section>
+
+      <section class="connection-card" id="connection-card" aria-labelledby="connection-title" hidden>
+        <h1 class="connection-title" id="connection-title">One quick connection</h1>
+        <p class="connection-copy" id="connection-copy" aria-live="polite">Breather never saves your chats.</p>
+        <ol class="connection-steps">
+          <li>In Codex, allow Breather in<br>Settings → Hooks.</li>
+          <li>Send your next message.<br>Monitoring starts once connected.</li>
+        </ol>
+        <div class="connection-actions">
+          <button type="button" class="connection-cancel" id="open-codex-project"
+            aria-label="Open a local project in Codex if no hooks are listed">List empty?</button>
+          <button type="button" class="connection-cancel" id="cancel-connection">Not now</button>
+        </div>
+      </section>
+
+      <footer>
+        <button type="button" class="start-monitoring" id="start-monitoring" hidden>
+          Start monitoring
+        </button>
+        <p class="footer-line" id="footer-line">Take care of yourself</p>
+      </footer>
+    </div>
+
+    <section class="support-view" id="support-view" aria-labelledby="support-title" hidden>
+      <div class="support-header">
+        <button type="button" class="back-button" id="close-support" aria-label="Back to Breather">Back</button>
+        <div>
+          <h1 id="support-title">Help &amp; Diagnostics</h1>
+          <p id="support-version">Breather</p>
+        </div>
       </div>
-      <div class="activity-row" id="session-row">
-        <span class="activity-label">Now</span>
-        <span class="activity-value" id="session-value">—</span>
+
+      <div class="support-status-card">
+        <div class="support-status-row">
+          <span>Status</span>
+          <strong id="support-monitoring">Checking…</strong>
+        </div>
+        <div class="support-status-row">
+          <span>Codex connection</span>
+          <strong id="support-codex">Checking…</strong>
+        </div>
+        <div class="support-status-row">
+          <span>Last signal</span>
+          <strong id="support-last-signal">—</strong>
+        </div>
+        <div class="support-status-row">
+          <span>Local storage</span>
+          <strong id="support-history">Checking…</strong>
+        </div>
       </div>
-      <div class="activity-row" id="interactions-row">
-        <span class="activity-label">Interactions</span>
-        <span class="activity-value" id="interactions-value">—</span>
+
+      <div class="support-actions" aria-label="Breather controls">
+        <button type="button" id="toggle-monitoring">Pause</button>
+        <button type="button" id="toggle-launch-at-login">Start at login</button>
+        <button type="button" id="test-notification">Test notification</button>
+        <button type="button" id="repair-setup">Repair setup</button>
+        <button type="button" id="export-diagnostics">Export diagnostics</button>
+        <button type="button" id="disconnect-codex">Disconnect Codex</button>
       </div>
+
+      <button type="button" class="delete-history" id="clear-history">Delete local history</button>
+      <p class="support-feedback" id="support-feedback" role="status" aria-live="polite"></p>
     </section>
-
-    <section class="intensity-group">
-      <div class="intensity-row">
-        <span class="intensity-label">Reminders</span>
-      </div>
-      <div class="slider-track-container">
-        <input
-          type="range"
-          id="intensity-slider"
-          min="1"
-          max="100"
-          value="50"
-          step="1"
-          class="slider"
-        >
-      </div>
-      <div class="slider-anchors">
-        <span>Less</span>
-        <span>More</span>
-      </div>
-    </section>
-
-    <footer>
-      <p class="footer-line">Take care of yourself</p>
-    </footer>
 
   </div>
-  <script src="blob.js?v=11"></script>
-  <script src="app.js?v=11"></script>
+  <script src="blob.js?v=12"></script>
+  <script src="app.js?v=21"></script>
 </body>
 </html>

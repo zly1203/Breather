@@ -1,32 +1,78 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const noSession = document.getElementById("no-session");
 const slider = document.getElementById("intensity-slider");
 const blobContainer = document.getElementById("blob-container");
-const brainStatus = document.getElementById("brain-status");
+const monitoringStatus = document.getElementById("monitoring-status");
+const intensitySaveStatus = document.getElementById("intensity-save-status");
+const startMonitoringButton = document.getElementById("start-monitoring");
+const footerLine = document.getElementById("footer-line");
+const activityCard = document.getElementById("activity-card");
+const intensityGroup = document.getElementById("intensity-group");
+const connectionCard = document.getElementById("connection-card");
+const connectionCopy = document.getElementById("connection-copy");
+const cancelConnectionButton = document.getElementById("cancel-connection");
+const openCodexProjectButton = document.getElementById("open-codex-project");
+const dashboardView = document.getElementById("dashboard-view");
+const supportView = document.getElementById("support-view");
+const openSupportButton = document.getElementById("open-support");
+const closeSupportButton = document.getElementById("close-support");
+const supportVersion = document.getElementById("support-version");
+const supportMonitoring = document.getElementById("support-monitoring");
+const supportCodex = document.getElementById("support-codex");
+const supportLastSignal = document.getElementById("support-last-signal");
+const supportHistory = document.getElementById("support-history");
+const supportFeedback = document.getElementById("support-feedback");
+const toggleMonitoringButton = document.getElementById("toggle-monitoring");
+const toggleLaunchAtLoginButton = document.getElementById("toggle-launch-at-login");
+const testNotificationButton = document.getElementById("test-notification");
+const repairSetupButton = document.getElementById("repair-setup");
+const exportDiagnosticsButton = document.getElementById("export-diagnostics");
+const disconnectCodexButton = document.getElementById("disconnect-codex");
+const clearHistoryButton = document.getElementById("clear-history");
 
-const sessionRow = document.getElementById("session-row");
 const sessionValueEl = document.getElementById("session-value");
-const interactionsRow = document.getElementById("interactions-row");
 const interactionsValueEl = document.getElementById("interactions-value");
-const todayRow = document.getElementById("today-row");
 const todayValueEl = document.getElementById("today-value");
 
 const STATE_MAP = {
-  idle:  { blob: "calm",  status: "" },
-  fresh: { blob: "fresh", status: "Deep in it. You got this." },
-  tired: { blob: "tired", status: "The outside world misses you." },
+  idle:  { blob: "calm" },
+  fresh: { blob: "fresh" },
+  tired: { blob: "tired" },
 };
 
-// Legacy fallback: if backend doesn't provide character, infer from duration.
-function inferCharacter(stats) {
-  if (!stats) return "idle";
-  if (stats.duration_minutes >= 60) return "tired";
-  return "fresh";
-}
-
 let currentBlobState = null;
+let latestCharacter = "idle";
+let blobTransitionTimer = null;
+let latestMonitoringState = null;
+let pauseNeedsPersistence = false;
+let intensityFeedbackTimer = null;
+const PAUSE_RESTART_WARNING = "Paused. Keep Breather open for now. If you quit and reopen it, monitoring may turn back on.";
+const CODEX_REVIEW_INSTRUCTIONS = "In Codex: Settings → Hooks. Review Breather if requested, then send a message. List empty? Use Open Codex project.";
+const CODEX_WAITING_INSTRUCTIONS = "Send a message in Codex. If no signal arrives, check Settings → Hooks.";
+const CONNECTION_COPY = "Breather never saves your chats.";
+let onboardingComplete = false;
+let supportVisible = false;
+let launchAtLoginEnabled = null;
+let diagnosticsPreview = null;
+let diagnosticsPreviewTimer = null;
+let destructiveResetTimer = null;
+let refreshPromise = null;
+let refreshRequested = false;
+let supportRefreshRevision = 0;
+// A deliberate Start may wait for Codex's real signal in this window only.
+// Never persist pending consent, grant hook trust, or synthesize that signal.
+let firstStartRequested = false;
+let startInProgress = false;
+let projectOpenInProgress = false;
+
+try {
+  onboardingComplete = localStorage.getItem("breather-codex-onboarding-v1") === "complete";
+} catch {}
+
+function isMonitoringConfigured() {
+  return latestMonitoringState?.configured === true;
+}
 
 function formatMinutes(min) {
   if (min < 1) return "<1m";
@@ -37,98 +83,720 @@ function formatMinutes(min) {
 }
 
 function updateBlob(stats) {
-  let stateKey;
-  if (!stats) {
-    stateKey = "idle";
-  } else if (stats.character) {
-    // Backend decides based on fatigue score vs. intensity-driven threshold.
-    // "idle" from backend maps to the same key here.
-    stateKey = stats.character === "idle" ? "idle" : stats.character;
-  } else {
-    // Fallback if backend doesn't send character yet.
-    stateKey = inferCharacter(stats);
-  }
+  // The desktop frontend and backend ship together; the backend is the single
+  // source of truth for fatigue. Connection/storage issues temporarily take
+  // visual precedence without changing the underlying session or score.
+  latestCharacter = stats && STATE_MAP[stats.character] ? stats.character : "idle";
+  renderBlob();
+}
+
+function hasStorageIssue() {
+  return ["write_pending", "protected"].includes(latestMonitoringState?.history);
+}
+
+function renderBlob() {
+  const needsAttention = hasStorageIssue() ||
+    ["error", "disconnect_error", "codex_not_found"].includes(latestMonitoringState?.setup);
+  const stateKey = needsAttention
+    ? "attention"
+    : latestMonitoringState?.setup === "review_required" ? "calm" : STATE_MAP[latestCharacter].blob;
 
   if (stateKey !== currentBlobState) {
+    clearTimeout(blobTransitionTimer);
     blobContainer.style.opacity = "0";
-    setTimeout(() => {
-      blobContainer.innerHTML = window.createBlobSVG(STATE_MAP[stateKey].blob);
-      brainStatus.textContent = STATE_MAP[stateKey].status;
+    blobTransitionTimer = setTimeout(() => {
+      blobContainer.innerHTML = window.createBlobSVG(stateKey);
       blobContainer.style.opacity = "1";
     }, 300);
     currentBlobState = stateKey;
   }
 }
 
-function setRow(rowEl, valueEl, value, show) {
-  if (show) {
-    rowEl.classList.remove("hidden");
-    if (valueEl && value !== undefined) valueEl.textContent = value;
+function updateMonitoringStatus(status) {
+  latestMonitoringState = status;
+  if (firstStartRequested && !startInProgress && (
+    status?.configured || hasStorageIssue() ||
+    !["review_required", "ready"].includes(status?.setup)
+  )) firstStartRequested = false;
+  // A general history error does not mean the user's pause was lost. Only
+  // retain this warning after an observed failed Pause in this UI.
+  if (status?.enabled || status?.history === "ready") {
+    pauseNeedsPersistence = false;
+    if (supportFeedback.textContent === PAUSE_RESTART_WARNING) {
+      setSupportFeedback(status.enabled ? "Monitoring resumed." : "Breather will stay paused when reopened.", "ok");
+    }
+  }
+  renderBlob();
+
+  if (!status) {
+    setMonitoringMessage("Checking connection…", "checking");
+    updateStartControl();
+    return;
+  }
+
+  // Only the backend can confirm an explicit Start. The UI hint controls
+  // window presentation, never permission to begin monitoring.
+  if (status.configured) {
+    onboardingComplete = true;
+    try {
+      localStorage.setItem("breather-codex-onboarding-v1", "complete");
+    } catch {}
+  }
+
+  if (status.setup === "ready") {
+    if (!status.configured) {
+      setMonitoringMessage("Ready to monitor", "ok");
+    } else if (pauseNeedsPersistence) {
+      setMonitoringMessage("Paused · Keep Breather open", "attention");
+    } else if (hasStorageIssue()) {
+      setMonitoringMessage(
+        `${status.enabled ? "Monitoring" : "Paused"} · Check Help`,
+        "error",
+      );
+    } else if (status.enabled) {
+      setMonitoringMessage("Monitoring", "ok");
+    } else {
+      setMonitoringMessage("Paused", "attention");
+    }
+  } else if (status.setup === "disconnected") {
+    setMonitoringMessage("Codex connection · Paused", "attention");
+  } else if (status.setup === "disconnect_error") {
+    setMonitoringMessage("Codex disconnect needs attention", "error");
+  } else if (status.setup === "review_required") {
+    setMonitoringMessage(status.configured ? "Waiting for Codex" : firstStartRequested ? "Connect Codex" : "Not started", "checking");
+  } else if (status.setup === "codex_not_found") {
+    setMonitoringMessage(
+      status.configured ? "Codex connection needs attention" : "Open Codex to connect",
+      "attention",
+    );
+  } else if (status.setup === "error") {
+    setMonitoringMessage("Setup needs attention", "error");
   } else {
-    rowEl.classList.add("hidden");
+    setMonitoringMessage("Connecting to Codex…", "checking");
+  }
+
+  updateStartControl();
+  if (supportVisible) renderSupportStatus(status);
+  if (firstStartRequested && status.setup === "ready") void startMonitoring();
+}
+
+function setMonitoringMessage(text, tone) {
+  // Avoid retriggering the aria-live region on the 10-second refresh when
+  // nothing visible has changed.
+  if (monitoringStatus.textContent !== text) monitoringStatus.textContent = text;
+  if (monitoringStatus.dataset.tone !== tone) monitoringStatus.dataset.tone = tone;
+}
+
+function updateIntensitySaveStatus(text = "", tone = "neutral") {
+  clearTimeout(intensityFeedbackTimer);
+  if (intensitySaveStatus.textContent !== text) intensitySaveStatus.textContent = text;
+  if (intensitySaveStatus.dataset.tone !== tone) intensitySaveStatus.dataset.tone = tone;
+  // Acknowledge an adjustment briefly, not as a permanent second status.
+  // A later adjustment/error cancels this timer; refreshes never recreate it.
+  if (tone === "saved") {
+    intensityFeedbackTimer = setTimeout(() => updateIntensitySaveStatus(), 1800);
   }
 }
 
-async function refresh() {
-  let sessionStats = null;
-  let todayTotal = 0;
-
-  try {
-    const stats = await invoke("get_session_stats");
-    if (stats && stats.duration_minutes !== undefined) {
-      sessionStats = stats;
-    }
-  } catch {}
-
-  try {
-    todayTotal = await invoke("get_today_total");
-  } catch {}
-
-  // Header text + blob.
-  if (sessionStats) {
-    noSession.classList.add("hidden");
-    updateBlob(sessionStats);
-  } else {
-    noSession.classList.remove("hidden");
-    updateBlob(null);
+function updateStartControl() {
+  const setup = latestMonitoringState?.setup;
+  const configured = isMonitoringConfigured();
+  activityCard.hidden = firstStartRequested;
+  intensityGroup.hidden = firstStartRequested;
+  connectionCard.hidden = !firstStartRequested;
+  cancelConnectionButton.disabled = startInProgress;
+  openCodexProjectButton.disabled = startInProgress || projectOpenInProgress;
+  openSupportButton.disabled = startInProgress || projectOpenInProgress;
+  if (startInProgress || projectOpenInProgress) {
+    startMonitoringButton.hidden = false;
+    startMonitoringButton.disabled = true;
+    startMonitoringButton.textContent = startInProgress ? "Starting…" : "Opening Codex…";
+    footerLine.hidden = true;
+    return;
   }
+  const setupNeedsRetry =
+    setup === "codex_not_found" ||
+    setup === "error" ||
+    setup === "disconnected" ||
+    setup === "disconnect_error";
+  const showAction = !configured || setupNeedsRetry || setup === "review_required" || latestMonitoringState?.enabled === false;
+  startMonitoringButton.hidden = !showAction;
+  footerLine.hidden = showAction;
 
-  // Activity card: always 3 rows, "—" as placeholder for missing values.
-  const sessionMin = sessionStats ? sessionStats.duration_minutes : 0;
-  const hasSession = !!sessionStats;
+  if (!showAction) return;
 
-  todayRow.classList.remove("hidden");
-  todayValueEl.textContent = todayTotal > 0 ? formatMinutes(todayTotal) : "—";
+  if (setup === "ready" && intensityLoaded) {
+    startMonitoringButton.disabled = false;
+    startMonitoringButton.textContent = configured ? "Resume monitoring" : "Start monitoring";
+  } else if (setup === "ready") {
+    startMonitoringButton.disabled = true;
+    startMonitoringButton.textContent = "Loading settings…";
+  } else if (setup === "disconnected") {
+    startMonitoringButton.disabled = false;
+    startMonitoringButton.textContent = "Reconnect Codex";
+  } else if (setup === "disconnect_error") {
+    startMonitoringButton.disabled = false;
+    startMonitoringButton.textContent = "Retry disconnect";
+  } else if (setup === "review_required") {
+    startMonitoringButton.disabled = configured || firstStartRequested || !intensityLoaded || hasStorageIssue();
+    startMonitoringButton.textContent = configured || firstStartRequested ? "Waiting for Codex" : "Start monitoring";
+  } else if (setup === "codex_not_found" || setup === "error") {
+    startMonitoringButton.disabled = false;
+    startMonitoringButton.textContent = "Retry setup";
+  } else {
+    startMonitoringButton.disabled = true;
+    startMonitoringButton.textContent = "Connecting…";
+  }
+}
 
-  sessionRow.classList.remove("hidden");
-  sessionValueEl.textContent = hasSession ? formatMinutes(sessionMin) : "—";
+function refresh() {
+  refreshRequested = true;
+  if (!refreshPromise) refreshPromise = refreshUntilCurrent();
+  return refreshPromise;
+}
 
-  interactionsRow.classList.remove("hidden");
-  interactionsValueEl.textContent = hasSession ? sessionStats.interaction_count : "—";
+async function refreshUntilCurrent() {
+  try {
+    while (refreshRequested) {
+      refreshRequested = false;
+      const [session, today, monitoring] = await Promise.allSettled([
+        invoke("get_session_stats"),
+        invoke("get_today_total"),
+        invoke("get_monitoring_status"),
+      ]);
 
+      // Events or user actions arriving during a read request a fresh pass.
+      // Do not briefly paint the older state after, for example, Pause.
+      if (refreshRequested) continue;
+
+      // A failed read is not an empty session or a lost connection. Keep each
+      // last successful value, while a successful null still clears a session.
+      if (
+        session.status === "fulfilled" &&
+        (session.value === null || Number.isFinite(session.value?.duration_minutes))
+      ) {
+        const stats = session.value;
+        updateBlob(stats);
+        sessionValueEl.textContent = stats ? formatMinutes(stats.duration_minutes) : "—";
+        interactionsValueEl.textContent = stats ? stats.interaction_count : "—";
+      }
+      if (today.status === "fulfilled" && Number.isFinite(today.value)) {
+        todayValueEl.textContent = today.value > 0 ? formatMinutes(today.value) : "—";
+      }
+      if (monitoring.status === "fulfilled" && monitoring.value) {
+        updateMonitoringStatus(monitoring.value);
+      }
+    }
+  } finally {
+    refreshPromise = null;
+  }
 }
 
 async function loadIntensity() {
   try {
     const level = await invoke("get_intensity");
     slider.value = level;
-  } catch {}
+    slider.disabled = false;
+    lastSavedIntensity = level;
+    intensityLoaded = true;
+    updateIntensitySaveStatus();
+    updateStartControl();
+    if (firstStartRequested && latestMonitoringState?.setup === "ready") void startMonitoring();
+  } catch {
+    updateIntensitySaveStatus("Unavailable", "error");
+  }
 }
 
-slider.addEventListener("input", async () => {
+let intensitySaveTimer = null;
+let intensitySaveRevision = 0;
+let lastSavedIntensity = null;
+let intensityLoaded = false;
+let intensitySaveChain = Promise.resolve();
+
+function scheduleIntensitySave(delay = 180) {
+  if (!isMonitoringConfigured()) {
+    updateIntensitySaveStatus();
+    return;
+  }
+
   const level = parseInt(slider.value);
+  const revision = ++intensitySaveRevision;
+  updateIntensitySaveStatus("Updating…", "saving");
+  clearTimeout(intensitySaveTimer);
+  intensitySaveTimer = setTimeout(() => {
+    intensitySaveChain = intensitySaveChain.then(async () => {
+      if (level === lastSavedIntensity) {
+        if (revision === intensitySaveRevision) {
+          updateIntensitySaveStatus();
+        }
+        return;
+      }
+      try {
+        await invoke("set_intensity", { level });
+        lastSavedIntensity = level;
+        if (revision === intensitySaveRevision) {
+          updateIntensitySaveStatus("Updated", "saved");
+          refresh();
+        }
+      } catch {
+        if (revision === intensitySaveRevision) {
+          slider.value = lastSavedIntensity;
+          updateIntensitySaveStatus("Previous level kept", "error");
+        }
+      }
+    });
+  }, delay);
+}
+
+function setSupportFeedback(text, tone = "neutral") {
+  if (supportFeedback.textContent !== text) supportFeedback.textContent = text;
+  supportFeedback.dataset.tone = tone;
+}
+
+function formatSignalTime(timestampMs) {
+  if (!Number.isFinite(timestampMs)) return "Not received yet";
+  const elapsed = Math.max(0, Date.now() - timestampMs);
+  if (elapsed < 60_000) return "Just now";
+  if (elapsed < 60 * 60_000) return `${Math.floor(elapsed / 60_000)}m ago`;
+  if (elapsed < 24 * 60 * 60_000) return `${Math.floor(elapsed / (60 * 60_000))}h ago`;
+  return new Date(timestampMs).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+  });
+}
+
+function historyStatusLabel(status) {
+  if (status === "write_pending") return "Retrying save";
+  if (status === "protected") return "Needs attention";
+  return "Saving normally";
+}
+
+function setupRecoveryCommand(setup) {
+  return setup === "disconnected" ? "reconnect_codex" : "retry_monitoring_setup";
+}
+
+function codexConnectionInstructions() {
+  return isMonitoringConfigured() ? CODEX_WAITING_INSTRUCTIONS : CODEX_REVIEW_INSTRUCTIONS;
+}
+
+function renderSupportStatus(status) {
+  if (status) {
+    supportVersion.textContent = `Breather ${status.app_version || ""}`.trim();
+    supportMonitoring.textContent = !status.configured
+      ? "Not started"
+      : status.enabled
+        ? status.setup === "ready" ? "Monitoring" : status.setup === "review_required" ? "Waiting for Codex" : "Needs attention"
+        : "Paused";
+    const codexLabels = {
+      checking: "Checking",
+      ready: "Connected",
+      disconnected: "Disconnected",
+      disconnect_error: "Disconnect needs attention",
+      codex_not_found: "Not found",
+      review_required: "Waiting for Codex",
+      error: "Needs attention",
+    };
+    supportCodex.textContent = codexLabels[status.setup] || "Checking";
+    supportLastSignal.textContent = formatSignalTime(status.last_signal_at);
+    supportHistory.textContent = historyStatusLabel(status.history);
+    toggleMonitoringButton.textContent = status.enabled ? "Pause monitoring" : "Resume monitoring";
+    // A running monitor must always remain pausable, even while Codex setup
+    // is being checked or needs repair. Only Resume depends on a ready hook.
+    toggleMonitoringButton.disabled =
+      !status.configured || (!status.enabled && status.setup !== "ready");
+    repairSetupButton.textContent = projectOpenInProgress
+      ? "Opening Codex…"
+      : status.setup === "review_required"
+        ? "Open Codex project"
+        : status.setup === "disconnected"
+        ? "Reconnect Codex"
+        : status.setup === "disconnect_error"
+          ? "Retry disconnect"
+          : "Repair setup";
+    repairSetupButton.disabled = status.setup === "checking" || projectOpenInProgress;
+    disconnectCodexButton.disabled =
+      status.setup === "checking" ||
+      status.setup === "disconnected" ||
+      status.setup === "codex_not_found";
+    if (status.setup === "review_required" && !supportFeedback.textContent) {
+      setSupportFeedback(codexConnectionInstructions());
+    } else if (status.setup !== "review_required" && [CODEX_REVIEW_INSTRUCTIONS, CODEX_WAITING_INSTRUCTIONS].includes(supportFeedback.textContent)) {
+      setSupportFeedback(status.setup === "ready" ? "Codex connected." : "", status.setup === "ready" ? "ok" : "neutral");
+    }
+  }
+}
+
+async function refreshSupport() {
+  if (!supportVisible) return;
+  const revision = ++supportRefreshRevision;
+  renderSupportStatus(latestMonitoringState);
+  await refresh();
+
+  try {
+    const enabled = await invoke("get_launch_at_login");
+    if (revision !== supportRefreshRevision || !supportVisible) return;
+    launchAtLoginEnabled = enabled;
+    toggleLaunchAtLoginButton.textContent = launchAtLoginEnabled
+      ? "Stop starting at login"
+      : "Start at login";
+    toggleLaunchAtLoginButton.disabled = false;
+  } catch {
+    if (revision !== supportRefreshRevision || !supportVisible) return;
+    launchAtLoginEnabled = null;
+    toggleLaunchAtLoginButton.textContent = "Login setting unavailable";
+    toggleLaunchAtLoginButton.disabled = true;
+  }
+}
+
+function showSupport(show) {
+  if (startInProgress || projectOpenInProgress) return;
+  if (show && firstStartRequested) cancelFirstStart();
+  supportVisible = show;
+  dashboardView.hidden = show;
+  supportView.hidden = !show;
+  openSupportButton.hidden = show;
+  if (show) {
+    setSupportFeedback(pauseNeedsPersistence ? PAUSE_RESTART_WARNING : "", pauseNeedsPersistence ? "error" : "neutral");
+    refreshSupport();
+    closeSupportButton.focus();
+  } else {
+    supportRefreshRevision += 1;
+    resetDestructiveButtons();
+    clearTimeout(diagnosticsPreviewTimer);
+    diagnosticsPreview = null;
+    exportDiagnosticsButton.textContent = "Export diagnostics";
+    openSupportButton.focus();
+  }
+}
+
+async function runSupportAction(
+  button,
+  pendingText,
+  action,
+  successText,
+  failureText = "That change could not be completed safely.",
+) {
+  button.disabled = true;
+  setSupportFeedback(pendingText);
+  try {
+    await action();
+    await refresh();
+    setSupportFeedback(typeof successText === "function" ? successText() : successText, "ok");
+    return true;
+  } catch {
+    // Re-read state before describing a fail-closed action. A disk error may
+    // prevent persistence while Pause still succeeds for the current run.
+    await refresh();
+    const message = typeof failureText === "function" ? failureText() : failureText;
+    setSupportFeedback(message, "error");
+    return false;
+  } finally {
+    button.disabled = false;
+    await refreshSupport();
+  }
+}
+
+function resetDestructiveButtons() {
+  clearTimeout(destructiveResetTimer);
+  destructiveResetTimer = null;
+  clearHistoryButton.dataset.confirming = "false";
+  clearHistoryButton.textContent = "Delete local history";
+  disconnectCodexButton.dataset.confirming = "false";
+  disconnectCodexButton.textContent = "Disconnect Codex";
+}
+
+function armDestructiveButton(button, confirmationText) {
+  const alreadyConfirming = button.dataset.confirming === "true";
+  if (alreadyConfirming) return true;
+  resetDestructiveButtons();
+  button.dataset.confirming = "true";
+  button.textContent = confirmationText;
+  destructiveResetTimer = setTimeout(resetDestructiveButtons, 6000);
+  return false;
+}
+
+openSupportButton.addEventListener("click", () => showSupport(true));
+closeSupportButton.addEventListener("click", () => showSupport(false));
+
+toggleMonitoringButton.addEventListener("click", async () => {
+  const enabled = !!latestMonitoringState?.enabled;
+  if (!isMonitoringConfigured() || (!enabled && latestMonitoringState?.setup !== "ready")) return;
+  await runSupportAction(
+    toggleMonitoringButton,
+    enabled ? "Pausing…" : "Resuming…",
+    () => invoke(enabled ? "disable_monitoring" : "enable_monitoring"),
+    enabled ? "Monitoring paused." : "Monitoring resumed.",
+    () => {
+      if (enabled && latestMonitoringState?.enabled === false) {
+        pauseNeedsPersistence = hasStorageIssue();
+        updateMonitoringStatus(latestMonitoringState);
+        return pauseNeedsPersistence ? PAUSE_RESTART_WARNING : "Monitoring paused.";
+      }
+      return "That change could not be completed safely.";
+    },
+  );
+});
+
+toggleLaunchAtLoginButton.addEventListener("click", async () => {
+  if (launchAtLoginEnabled === null) return;
+  const next = !launchAtLoginEnabled;
+  const succeeded = await runSupportAction(
+    toggleLaunchAtLoginButton,
+    "Updating login setting…",
+    () => invoke("set_launch_at_login", { enabled: next }),
+    next ? "Breather will start at login." : "Breather will not start at login.",
+  );
+  if (succeeded) launchAtLoginEnabled = next;
+});
+
+testNotificationButton.addEventListener("click", async () => {
+  const succeeded = await runSupportAction(
+    testNotificationButton,
+    "Sending test…",
+    () => invoke("test_notification"),
+    "Test sent. If it is hidden, check macOS Notification settings.",
+  );
+  if (succeeded) testNotificationButton.textContent = "Send another test";
+});
+
+repairSetupButton.addEventListener("click", () => {
+  if (projectOpenInProgress) return;
+  const setup = latestMonitoringState?.setup;
+  if (setup === "review_required") return openCodexProject();
+  const reconnecting = setup === "disconnected";
+  const retryingDisconnect = setup === "disconnect_error";
+  return runSupportAction(
+    repairSetupButton,
+    reconnecting
+      ? "Reconnecting Codex…"
+      : retryingDisconnect
+        ? "Retrying disconnect…"
+        : "Checking Codex setup…",
+    () => invoke(setupRecoveryCommand(setup)),
+    () => latestMonitoringState?.setup === "review_required"
+      ? codexConnectionInstructions()
+      : reconnecting
+        ? "Codex reconnected. Monitoring is still paused."
+        : retryingDisconnect
+          ? "Codex disconnected. Monitoring remains paused."
+          : "Codex setup is ready.",
+  );
+});
+
+exportDiagnosticsButton.addEventListener("click", async () => {
+  if (!diagnosticsPreview) {
+    exportDiagnosticsButton.disabled = true;
+    setSupportFeedback("Preparing a privacy-safe preview…");
+    try {
+      const preview = await invoke("get_diagnostics_snapshot");
+      const privacy = preview?.privacy || {};
+      const isSafe =
+        privacy.contains_prompt_content === false &&
+        privacy.contains_file_or_project_paths === false &&
+        privacy.contains_claude_session_identifiers === false &&
+        privacy.contains_codex_session_identifiers === false &&
+        privacy.contains_raw_application_logs === false &&
+        privacy.uploaded_automatically === false;
+      if (!isSafe) throw new Error("unsafe diagnostic contract");
+      diagnosticsPreview = preview;
+      exportDiagnosticsButton.textContent = "Choose save location";
+      setSupportFeedback(
+        `Preview: ${preview.event_count} technical events; no work content or paths. Click again to save.`,
+        "ok",
+      );
+      clearTimeout(diagnosticsPreviewTimer);
+      diagnosticsPreviewTimer = setTimeout(() => {
+        diagnosticsPreview = null;
+        exportDiagnosticsButton.textContent = "Export diagnostics";
+      }, 15000);
+    } catch {
+      setSupportFeedback("Diagnostics are unavailable for this run.", "error");
+    } finally {
+      exportDiagnosticsButton.disabled = false;
+    }
+    return;
+  }
+
+  exportDiagnosticsButton.disabled = true;
+  setSupportFeedback("Waiting for a save location…");
+  try {
+    const destinationPath = await invoke("choose_diagnostics_destination");
+    if (!destinationPath) {
+      setSupportFeedback("Export cancelled. Nothing was written.");
+      return;
+    }
+    await invoke("export_diagnostics", { destinationPath });
+    diagnosticsPreview = null;
+    exportDiagnosticsButton.textContent = "Export diagnostics";
+    setSupportFeedback("Diagnostics saved. Review the file before sharing it.", "ok");
+  } catch {
+    setSupportFeedback("Diagnostics could not be saved at that location.", "error");
+  } finally {
+    exportDiagnosticsButton.disabled = false;
+  }
+});
+
+disconnectCodexButton.addEventListener("click", async () => {
+  if (!armDestructiveButton(disconnectCodexButton, "Click again to disconnect")) {
+    setSupportFeedback("History is preserved. Only Breather’s Codex hooks will be removed.");
+    return;
+  }
+  resetDestructiveButtons();
+  await runSupportAction(
+    disconnectCodexButton,
+    "Disconnecting Codex…",
+    () => invoke("disconnect_codex"),
+    "Codex disconnected. Your history was preserved.",
+    () =>
+      latestMonitoringState?.enabled === false
+        ? "Codex stayed connected, but monitoring is paused for this run. The pause was not saved."
+        : "Codex could not be disconnected safely.",
+  );
+});
+
+clearHistoryButton.addEventListener("click", async () => {
+  if (!armDestructiveButton(clearHistoryButton, "Click again to permanently delete")) {
+    setSupportFeedback("This deletes Breather activity only. Codex settings are unchanged.");
+    return;
+  }
+  resetDestructiveButtons();
+  await runSupportAction(
+    clearHistoryButton,
+    "Deleting local history…",
+    () => invoke("clear_activity"),
+    "Local Breather history deleted.",
+  );
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (supportVisible) showSupport(false);
+  else if (firstStartRequested) cancelFirstStart();
+});
+
+slider.addEventListener("input", () => scheduleIntensitySave());
+slider.addEventListener("change", () => scheduleIntensitySave(0));
+
+function cancelFirstStart() {
+  if (startInProgress) return;
+  firstStartRequested = false;
+  updateMonitoringStatus(latestMonitoringState);
+  startMonitoringButton.focus();
+}
+
+cancelConnectionButton.addEventListener("click", cancelFirstStart);
+
+openCodexProjectButton.addEventListener("click", () => {
+  if (firstStartRequested) return openCodexProject();
+});
+
+async function openCodexProject() {
+  if (startInProgress || projectOpenInProgress) return;
+  const fromSupport = supportVisible;
+  projectOpenInProgress = true;
+  updateStartControl();
+  if (fromSupport) renderSupportStatus(latestMonitoringState);
+  try {
+    // The native picker opens only the project the user chooses. It does not
+    // edit Codex's private state, approve hooks, or send a model request.
+    const opened = await invoke("open_codex_project");
+    if (fromSupport) {
+      setSupportFeedback(opened
+        ? "Project opened. Reload Hooks in Codex, then review Breather."
+        : "No folder selected. Monitoring is unchanged.");
+    } else if (firstStartRequested) {
+      if (!opened) cancelFirstStart();
+      else connectionCopy.textContent = "Project opened. Reload Hooks in Codex.";
+    }
+  } catch {
+    cancelFirstStart();
+    if (fromSupport) setSupportFeedback("Couldn’t open Codex. Open a local project there, then check Hooks.", "error");
+    else updateIntensitySaveStatus("Couldn’t open Codex", "error");
+  } finally {
+    projectOpenInProgress = false;
+    updateStartControl();
+    if (fromSupport) renderSupportStatus(latestMonitoringState);
+    if (firstStartRequested && latestMonitoringState?.setup === "ready") void startMonitoring();
+  }
+}
+
+startMonitoringButton.addEventListener("click", async () => {
+  if (startInProgress || projectOpenInProgress) return;
+  const setup = latestMonitoringState?.setup;
+  if (setup === "review_required" && !isMonitoringConfigured()) {
+    if (!intensityLoaded || hasStorageIssue() || firstStartRequested) return;
+    connectionCopy.textContent = CONNECTION_COPY;
+    firstStartRequested = true;
+    updateMonitoringStatus(latestMonitoringState);
+    cancelConnectionButton.focus();
+    return;
+  }
+  if (setup !== "ready") {
+    if (!setup || setup === "checking" || setup === "review_required") return;
+
+    startMonitoringButton.disabled = true;
+    startMonitoringButton.textContent = "Checking…";
+    try {
+      await invoke(setupRecoveryCommand(setup));
+    } catch {}
+    await refresh();
+    return;
+  }
+  await startMonitoring();
+});
+
+async function startMonitoring() {
+  if (startInProgress || projectOpenInProgress || latestMonitoringState?.setup !== "ready" || !intensityLoaded) return;
+  if (hasStorageIssue()) {
+    firstStartRequested = false;
+    updateStartControl();
+    updateIntensitySaveStatus("Check local storage in Help", "error");
+    return;
+  }
+  startInProgress = true;
+  updateStartControl();
+  const level = parseInt(slider.value);
+
   try {
     await invoke("set_intensity", { level });
+    // Recheck after saving: a disconnect or storage failure must not turn a
+    // previously requested Start into a later, unexpected activation.
+    if (latestMonitoringState?.setup !== "ready" || hasStorageIssue()) return;
+    await invoke("enable_monitoring");
+    lastSavedIntensity = level;
+    onboardingComplete = true;
+    try {
+      localStorage.setItem("breather-codex-onboarding-v1", "complete");
+    } catch {}
+    updateIntensitySaveStatus();
+    firstStartRequested = false;
+    latestMonitoringState = { ...latestMonitoringState, configured: true, enabled: true };
+    updateMonitoringStatus(latestMonitoringState);
     refresh();
-  } catch {}
-});
+  } catch {
+    firstStartRequested = false;
+    updateIntensitySaveStatus("Couldn’t start", "error");
+  } finally {
+    firstStartRequested = false;
+    startInProgress = false;
+    updateStartControl();
+  }
+}
 
 listen("session-updated", () => {
   refresh();
 });
 
+listen("monitoring-status-updated", () => {
+  refresh();
+});
+
 // Initial render.
 updateBlob(null);
+updateStartControl();
+if (!onboardingComplete) {
+  invoke("show_onboarding_window").catch(() => {});
+}
 loadIntensity();
 refresh();
 setInterval(refresh, 10000);

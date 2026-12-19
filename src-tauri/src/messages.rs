@@ -217,10 +217,11 @@ mod tests {
         for sev in all_severities() {
             for reason in all_reasons() {
                 let msg = get_reminder(&sev, &reason);
-                assert!(!msg.is_empty(),
-                    "empty message for {:?} / {:?}", sev, reason);
-                assert!(msg.len() > 10,
-                    "suspiciously short message for {:?} / {:?}: {}", sev, reason, msg);
+                assert!(!msg.is_empty(), "empty message for {sev:?} / {reason:?}");
+                assert!(
+                    msg.len() > 10,
+                    "suspiciously short message for {sev:?} / {reason:?}: {msg}"
+                );
             }
         }
     }
@@ -232,8 +233,10 @@ mod tests {
             for reason in all_reasons() {
                 for _ in 0..20 {
                     let msg = get_reminder(&sev, &reason);
-                    assert!(!msg.contains('\u{2014}'),
-                        "em dash found in {:?} / {:?}: {}", sev, reason, msg);
+                    assert!(
+                        !msg.contains('\u{2014}'),
+                        "em dash found in {sev:?} / {reason:?}: {msg}"
+                    );
                 }
             }
         }
@@ -244,9 +247,15 @@ mod tests {
         // Each pool has multiple messages; over many draws we should see variety.
         let mut seen = std::collections::HashSet::new();
         for _ in 0..50 {
-            seen.insert(get_reminder(&Severity::Moderate, &FatigueReason::LongSession));
+            seen.insert(get_reminder(
+                &Severity::Moderate,
+                &FatigueReason::LongSession,
+            ));
         }
-        assert!(seen.len() >= 3, "message pool looks degenerate: only {} unique in 50 draws", seen.len());
+        assert!(
+            seen.len() >= 3,
+            "message pool looks degenerate: only {} unique in 50 draws",
+            seen.len()
+        );
     }
 }
-

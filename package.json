@@ -1,16 +1,22 @@
 {
-  "name": "breather",
-  "version": "0.1.0",
+  "name": "breather-claude-code",
+  "version": "0.2.0",
   "description": "A quiet reminder that you're still human.",
   "bin": {
-    "breather": "./bin/breather.js"
+    "breather": "bin/breather.js"
   },
   "files": [
     "bin/",
-    "src/"
+    "hook/"
   ],
+  "scripts": {
+    "preview": "node tools/preview.cjs",
+    "test": "node --test tests/*.test.js",
+    "tauri": "tauri"
+  },
   "keywords": [
     "claude-code",
+    "codex",
     "ai-coding",
     "break-reminder",
     "wellbeing",
@@ -18,8 +24,9 @@
   ],
   "license": "SEE LICENSE IN LICENSE",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
+  "private": true,
   "devDependencies": {
     "@tauri-apps/cli": "^2.10.1"
   }
