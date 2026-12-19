@@ -1,3 +1,4 @@
+mod codex_connection;
 mod codex_install;
 mod controls;
 mod diagnostics;
@@ -594,6 +595,7 @@ pub fn run() {
             retry_monitoring_setup,
             reconnect_codex,
             disconnect_codex,
+            codex_connection::open_codex_project,
             controls::get_launch_at_login,
             controls::set_launch_at_login,
             controls::test_notification,

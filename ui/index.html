@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Breather</title>
-  <link rel="stylesheet" href="style.css?v=19">
+  <link rel="stylesheet" href="style.css?v=21">
 </head>
 <body>
   <div class="container">
@@ -24,7 +24,7 @@
         </div>
       </header>
 
-      <section class="activity-card">
+      <section class="activity-card" id="activity-card">
         <div class="activity-row">
           <span class="activity-label">Today</span>
           <span class="activity-value" id="today-value">—</span>
@@ -39,7 +39,7 @@
         </div>
       </section>
 
-      <section class="intensity-group">
+      <section class="intensity-group" id="intensity-group">
         <div class="intensity-row">
           <label class="intensity-label" for="intensity-slider">Remind me</label>
           <span class="intensity-save-status" id="intensity-save-status" data-tone="neutral" aria-live="polite">
@@ -62,6 +62,20 @@
         <div class="slider-anchors">
           <span>Less often</span>
           <span>More often</span>
+        </div>
+      </section>
+
+      <section class="connection-card" id="connection-card" aria-labelledby="connection-title" hidden>
+        <h1 class="connection-title" id="connection-title">One quick connection</h1>
+        <p class="connection-copy" id="connection-copy" aria-live="polite">Breather never saves your chats.</p>
+        <ol class="connection-steps">
+          <li>In Codex, allow Breather in<br>Settings → Hooks.</li>
+          <li>Send your next message.<br>Monitoring starts once connected.</li>
+        </ol>
+        <div class="connection-actions">
+          <button type="button" class="connection-cancel" id="open-codex-project"
+            aria-label="Open a local project in Codex if no hooks are listed">List empty?</button>
+          <button type="button" class="connection-cancel" id="cancel-connection">Not now</button>
         </div>
       </section>
 
@@ -116,6 +130,6 @@
 
   </div>
   <script src="blob.js?v=12"></script>
-  <script src="app.js?v=19"></script>
+  <script src="app.js?v=21"></script>
 </body>
 </html>

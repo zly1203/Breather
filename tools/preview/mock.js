@@ -40,7 +40,7 @@
     status.last_signal_at = Date.now();
     tell(status.configured
       ? "已模拟收到 Codex 信号，已按上次选择恢复监测。不需要重新设置，也没有发送真实消息。"
-      : "已模拟收到 Codex 信号。现在连接已确认，但还没开始监测；点 Start monitoring 才开始。没有发送真实消息。");
+      : "已模拟收到 Codex 信号。若刚才点过 Start 且未取消，就会开始；否则仍等待你点 Start。没有发送真实消息。");
     notify();
   });
   window.__TAURI__ = {
@@ -84,6 +84,9 @@
           case "test_notification":
             tell("通知操作已模拟；浏览器预览不会发送 macOS 通知，原生通知仍需实机验证。");
             return;
+          case "open_codex_project":
+            tell("已模拟打开你选择的本地项目。真实应用会弹出文件夹选择框，再交给 Codex 打开；不会替你授权，也不会发送消息。这里没有打开真实应用。");
+            return true;
           case "retry_monitoring_setup":
           case "reconnect_codex":
             status.setup = "review_required";

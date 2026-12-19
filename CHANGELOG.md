@@ -7,6 +7,8 @@ not development snapshots.
 
 ### Added
 
+- A conditional empty-Hooks recovery action opens a user-selected local project
+  in the installed Codex app, without sending a prompt or granting hook trust.
 - Codex-first desktop connection, with an explicit hook-review gate and a
   fresh verified local signal before setup is shown as ready.
 - Codex Submit/Stop, Interrupt, and SessionEnd handling with provider-separated
@@ -30,6 +32,12 @@ not development snapshots.
 
 ### Changed
 
+- First Start works with the default reminder strength. If Codex still needs
+  connection approval, a cancellable two-step guide replaces the cards; the
+  same-window Start completes after a real verified signal. Approval alone,
+  cancellation, and reopening never authorize a first Start.
+- Stabilized compact dashboard sizing and preserved the 28px bottom inset
+  without changing artwork, fonts, palette, or the 320×420 no-scroll window.
 - A single Monitoring label replaces On/Active. The slider reads Remind me /
   Less often / More often; adjustment feedback is brief, with no permanent Saved
   label. Session labels clarify statistic scope.

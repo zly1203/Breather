@@ -48,7 +48,7 @@
     </div>
     <aside>
       <h2>你可以这样检查</h2>
-      <p id="hint" role="status">先拖动提醒滑杆，再点 Start monitoring，看看是否清楚感受到“已经开始”。</p>
+      <p id="hint" role="status">直接点 Start monitoring 就能用默认提醒强度开始。滑杆可随时调整，不是必填步骤。</p>
       <button id="simulate-codex-signal" hidden>模拟已确认并发送消息</button>
       <h2>本轮已完成</h2>
       <ul>
@@ -72,8 +72,8 @@
   const signalButton = document.getElementById('simulate-codex-signal');
   let selectedScene = 'start';
   const tips = {
-    start: '先拖动提醒滑杆，再点 Start monitoring，看看是否清楚感受到“已经开始”。',
-    'review-required': '首次连接需要在 Codex 的 Settings → Hooks 确认 Breather，再发送一条消息。连接未确认前不会显示监测中。点 Help 查看说明，或点下方按钮模拟确认完成。',
+    start: '直接点 Start monitoring 就能用默认提醒强度开始。滑杆可随时调整，不是必填步骤。',
+    'review-required': '先点 Start monitoring 查看首次连接指引，再点下方按钮模拟 Codex 信号：收到信号后会完成刚才的开始请求。Not now 或打开 Help 可取消，不会擅自开始。这只是预览，不会连接真实 Codex。',
     waiting: '重新打开 Breather 后，先等待一条 Codex 消息确认连接仍有效；不代表需要重新设置。如果没有收到信号，再检查 Settings → Hooks。点击下方按钮可模拟信号到达。',
     on: 'Monitoring 表示已开始监测。此刻没有新活动也仍然开启，不再切换 On / Active。点击 Help 可以暂停。',
     active: 'Remind me → Less often / More often，直接调节提醒多少。调整成功只短暂出现 Updated，然后恢复安静；没有额外的保存按钮。',

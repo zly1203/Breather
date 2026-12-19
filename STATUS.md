@@ -1,6 +1,6 @@
 # Development status
 
-- Snapshot: 2026-12-16
+- Snapshot: 2026-12-19
 - Release state: 0.2.0 development candidate; public-release acceptance incomplete
 - Declared package, Cargo, lockfile, and Tauri versions: 0.2.0
 
@@ -224,6 +224,80 @@ for the dated competitive and evidence review.
 - Hosted verification must be green on the current head of
   [draft PR #1](https://github.com/zly1203/Breather/pull/1/checks) before merge;
   local results alone do not establish hosted success or release readiness.
+
+## Local test install and first-start UX on 2026-12-18
+
+- The hosted checks on committed head `226dc1d` passed. This result does not
+  cover the newer, local-only UI changes described below.
+- Moved the old installed 0.1.0 app and generated build cache/bundles to Trash
+  for recovery. Preserved source, artwork, preferences, activity history, and
+  existing provider files. A private state backup was made before migration.
+- Built and installed an Apple-silicon 0.2.0 local test app from `226dc1d`.
+  Ad-hoc local signature and DMG integrity verification passed. The app launched
+  successfully and registered the Codex-only connection, but monitoring was
+  still off awaiting user approval and explicit Start. This is not a Developer
+  ID-signed, notarized, universal, or publicly published release.
+- User feedback: the bottom action was cramped and the disabled hook-review
+  button was unclear. The local UI now uses a fixed-height layout with stable
+  line boxes and a 28px bottom inset, preserving existing artwork, fonts, and
+  palette. No scrolling or smaller text was introduced.
+- First Start needs no slider adjustment. While waiting for Codex approval,
+  a short guide replaces the statistics and slider. That explicit Start may
+  complete once the backend observes a real signal. Not now, Escape, Help,
+  setup/storage trouble, or a new window runtime cancels the pending request.
+  Nothing grants hook trust, simulates real events, or resumes a paused user.
+- Verification of this UI follow-up: 206 Node tests, repository policy/syntax,
+  whitespace checks, optimized Apple-silicon bundle build, and local signature
+  verification passed. Independent review found no blocking activation issue.
+  Rust/runtime logic and dependencies are unchanged; Rust tests were not rerun
+  for this UI-only update. The local simulated preview serves the new files.
+- On December 19, after the user explicitly quit the app, installed this UI
+  update from the verified read-only DMG and opened it successfully. The old
+  app was moved to Trash for recovery; activity and preferences were preserved.
+  Installed binary SHA-256: `23895f2a9dbf1fa4b586af9f42af0835090afd4708b5cdea0b607d041c625048`.
+  The download package remains `Breather_0.2.0_local-test_arm64.dmg`, SHA-256
+  `d3fb45f920b0acca201b9d42ef058d29ca60b2f082927f16a4c7d2bd113ea2d1`.
+  The temporary build directory had lost an icon resource, so it was not used
+  for installation; the DMG and the installed copy passed signature validation.
+  The 37 UI tests were independently rerun and passed before handoff.
+- Native visual acceptance remains pending; the user forbids screenshots.
+  No Chrome access, Claude invocation, trust approval, automatic first Start,
+  merge, or release occurred. This UI follow-up is still local-only source work.
+
+## Empty Hooks list recovery on 2026-12-19
+
+- Read-only checks confirmed all four Breather entries were valid and visible
+  to the installed Codex app-server, enabled but untrusted, with no parse
+  errors. The installed desktop Hooks view skips fetching when it has no local
+  project directory. This installation initially had no registered local
+  projects; opening this repository through the official `codex app PATH`
+  command added one. User confirmation of the refreshed Hooks screen and
+  subsequent authorization is still required; no trust was granted for them.
+- Added **List empty?** within the existing connection-card action row and
+  **Help → Open Codex project** while waiting for a connection. A native picker
+  opens the chosen local directory through the installed app's official CLI;
+  no new task prompt, private-state edits, or provider trust overrides.
+- Cancelling, launch failure, setup/storage errors, or Not now clear pending
+  first Start. Repeated clicks cannot overlap launches. A real ready signal
+  during a launch waits for completion; Help recovery never enables monitoring.
+  The opener has an eight-second process timeout and only reaps its own child.
+- Verification: 213 Node tests (44 UI), 216 Rust tests, strict all-target/all-
+  feature Clippy, and Rust formatting passed. These are automated checks,
+  not a claim that native visual or real notification acceptance is complete.
+- The project opener also checks the installed bundle's exact Codex identity;
+  an unrelated, missing, or malformed app is rejected without running a CLI.
+  Identity checking and launching both have bounded child-process waits.
+- Optimized Apple-silicon application build and local ad-hoc signature checks
+  passed. Binary SHA-256:
+  `9ee6f138633f0e87c5061e1999c89b736da0e3ee4aad39cb7934b1405523a70e`.
+  Verified DMG SHA-256:
+  `30fcd6160e931a541bed936510185ccc66b6296a0b9e45239aa689104a3ee816`.
+  The new `Breather_0.2.0_local-test_arm64.dmg` is in Downloads. Previous DMGs
+  and the redundant repository build cache were moved to Trash for recovery.
+  Replacement installation awaits the user quitting the running old Breather.
+  Hosted verification for this snapshot is pending; this is not a public
+  release. Existing preferences, history, and provider trust are preserved;
+  no screenshots, Chrome access, or live Claude use.
 
 ## Close-out sequence and acceptance criteria
 
