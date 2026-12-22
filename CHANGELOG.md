@@ -58,6 +58,8 @@ not development snapshots.
 
 ### Fixed
 
+- Empty-list recovery recognizes the current desktop app's embedded Codex CLI
+  as well as the previous executable location.
 - Codex event parsing now preserves invalid-character boundaries consistently
   across macOS versions instead of silently normalizing malformed identifiers.
   Known older Breather hook scripts upgrade safely without replacing user edits.

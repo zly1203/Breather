@@ -20,6 +20,8 @@ const OPEN_TIMED_OUT: &str =
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const IDENTITY_TIMEOUT: Duration = Duration::from_millis(500);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+// Newer desktop builds embed CodexCLI.app. Older ones ship a single binary.
+const EMBEDDED_CLI: &str = "codex-cli/CodexCLI.app/Contents/MacOS/codex";
 
 #[tauri::command]
 pub async fn open_codex_project(app_handle: AppHandle) -> Result<bool, String> {
@@ -88,22 +90,24 @@ fn bundled_cli(candidates: &[PathBuf]) -> Option<PathBuf> {
         if !resources.starts_with(&bundle) {
             return None;
         }
-        let cli = fs::canonicalize(resources.join("codex")).ok()?;
-        if !cli.starts_with(&resources) {
-            return None;
-        }
-        let metadata = fs::metadata(&cli).ok()?;
-        if !metadata.is_file() {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o111 == 0 {
+        [EMBEDDED_CLI, "codex"].into_iter().find_map(|relative| {
+            let cli = fs::canonicalize(resources.join(relative)).ok()?;
+            if !cli.starts_with(&resources) {
                 return None;
             }
-        }
-        Some(cli)
+            let metadata = fs::metadata(&cli).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    return None;
+                }
+            }
+            Some(cli)
+        })
     })
 }
 
@@ -362,6 +366,36 @@ mod tests {
         let linked_app = fixture.0.join("Linked.app");
         symlink(fixture.bundle(), &linked_app).unwrap();
         assert!(bundled_cli(&[linked_app]).is_none());
+    }
+
+    #[test]
+    fn embedded_desktop_cli_is_preferred_and_works_without_a_flat_binary() {
+        let fixture = Fixture::new();
+        let flat = fixture.install_fake_app("#!/bin/sh\nexit 0\n");
+        let nested = fixture
+            .bundle()
+            .join("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::copy(&flat, &nested).unwrap();
+        let expected = fs::canonicalize(nested).unwrap();
+        assert_eq!(bundled_cli(&[fixture.bundle()]), Some(expected.clone()));
+        fs::remove_file(flat).unwrap();
+        assert_eq!(bundled_cli(&[fixture.bundle()]), Some(expected));
+    }
+
+    #[test]
+    fn embedded_cli_cannot_escape_the_desktop_bundle() {
+        let fixture = Fixture::new();
+        let flat = fixture.install_fake_app("#!/bin/sh\nexit 0\n");
+        let nested = fixture
+            .bundle()
+            .join("Contents/Resources")
+            .join(EMBEDDED_CLI);
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        let outside = fixture.0.join("external-cli");
+        fs::rename(flat, &outside).unwrap();
+        symlink(outside, nested).unwrap();
+        assert!(bundled_cli(&[fixture.bundle()]).is_none());
     }
 
     #[test]

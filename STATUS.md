@@ -294,10 +294,32 @@ for the dated competitive and evidence review.
   `30fcd6160e931a541bed936510185ccc66b6296a0b9e45239aa689104a3ee816`.
   The new `Breather_0.2.0_local-test_arm64.dmg` is in Downloads. Previous DMGs
   and the redundant repository build cache were moved to Trash for recovery.
-  Replacement installation awaits the user quitting the running old Breather.
-  Hosted verification for this snapshot is pending; this is not a public
-  release. Existing preferences, history, and provider trust are preserved;
-  no screenshots, Chrome access, or live Claude use.
+  Installation of that build was deferred until Quit and superseded by
+  the December 22 build. All three [hosted checks for f999227](https://github.com/zly1203/Breather/actions/runs/50469766386)
+  passed.
+
+## Local reinstall and desktop compatibility on 2026-12-22
+
+- The installed desktop app (26.1209.41427, CLI 0.177.4) now puts the Codex
+  executable inside CodexCLI.app. Empty-list recovery checks this layout
+  first and retains the older flat layout. Both paths must resolve inside
+  the verified app's Resources directory. Added two regression tests.
+- Local verification passed for 218 Rust tests, 213 Node tests, formatting,
+  strict Clippy, repository checks, and an optimized Apple-silicon build.
+  Two isolated hook cases timed out during the first concurrent build.
+  Both passed individually and in the subsequent full run with unchanged
+  timeouts. The hosted checks above cover the previous commit only.
+- Verified the DMG and local ad-hoc signature, moved the old app, installer,
+  and previous staging copy to Trash, installed the new app and opened it.
+  The installed binary matched the mounted image and served authenticated
+  status locally. The state, hook configuration and adapter were unchanged.
+  This is a local test build. It has not been notarized or published.
+  - App binary SHA-256 `2b3fbf353c4fe7a7b2678708f6fbe97083ea51bb9dfb1faf1efbf0d511cd06a5`
+  - DMG SHA-256 `5210e4c3b7343d96eb92f0a062491e79ea98ba431bb62e3c6686508fb27df53e`
+- The local project is registered. Codex listed all four Breather hooks
+  with no errors or warnings, awaiting user trust. Monitoring remains off.
+  Confirm the desktop list with the user and verify a real interaction
+  after Start and review. No screenshots, Chrome access, or live Claude use.
 
 ## Close-out sequence and acceptance criteria
 
