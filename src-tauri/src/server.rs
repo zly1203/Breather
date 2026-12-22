@@ -1,6 +1,7 @@
+use crate::diagnostics::{DiagnosticEvent, Diagnostics};
 use crate::hook_install::{self, AuthToken};
 use crate::messages::get_reminder;
-use crate::rules::{character_state, claim_fatigue_reminder};
+use crate::rules::{character_state, claim_fatigue_reminder, ReminderClaim};
 use crate::state::{
     ActivityEventKind, EventOutcome, MonitoringProvider, SaveError, SaveStatus, StateManager,
 };
@@ -336,10 +337,21 @@ fn process_event_at(
     headers: &HeaderMap,
     raw_body: &[u8],
     now: i64,
+    on_connected: impl FnOnce(),
 ) -> Result<Option<EventOutcome>, StatusCode> {
+    let was_enabled = monitoring_enabled.load(Ordering::Acquire);
     let body = authenticate_event_request_at(authenticator, headers, raw_body, now)?;
-    if body.provider() == MonitoringProvider::Codex {
-        state_mgr.observe_codex_signal();
+    if let (MonitoringProvider::Codex, Some(source_id)) =
+        (body.provider(), body.source_id.as_deref())
+    {
+        if state_mgr.observe_codex_signal(body.event, source_id, body.turn_id.as_deref()) {
+            on_connected();
+        }
+    }
+    // Start may run as soon as the UI sees the verified pair. A setup reply
+    // received before Start must still never enter the activity ledger.
+    if !was_enabled {
+        return Ok(None);
     }
     record_event_if_enabled(state_mgr, monitoring_enabled, &body)
 }
@@ -366,6 +378,13 @@ async fn handle_event(
         &headers,
         &raw_body,
         current_unix_seconds(),
+        || {
+            server
+                .app_handle
+                .state::<Arc<Diagnostics>>()
+                .record(DiagnosticEvent::CodexConnected);
+            server.app_handle.emit("monitoring-status-updated", ()).ok();
+        },
     ) {
         Ok(Some(outcome)) => outcome,
         Ok(None) => return StatusCode::OK,
@@ -387,18 +406,29 @@ async fn handle_event(
         // waiting for retry, so keep the visible UI in sync either way.
         server.app_handle.emit("session-updated", ()).ok();
     }
-    if let Some(trigger) = reminder {
+    if let Some(claim) = reminder {
         // A claimed reminder must not become a phantom merely because the same
         // event hit a temporary disk error. The state stays dirty and the
         // hook still receives 500 so the save problem remains visible.
-        let message = get_reminder(&trigger.severity, &trigger.reason);
-        send_monitoring_notification(
-            &server.app_handle,
-            &server.state_mgr,
-            generation,
-            "Breather",
-            message,
-        );
+        std::thread::spawn(move || {
+            let message = get_reminder(&claim.trigger.severity, &claim.trigger.reason);
+            let mut submitted = false;
+            let attempted = server.state_mgr.dispatch_if_monitoring(generation, || {
+                submitted = send_notification_now(&server.app_handle, "Breather", message);
+            });
+            if !submitted {
+                if attempted {
+                    server
+                        .app_handle
+                        .state::<Arc<Diagnostics>>()
+                        .record(DiagnosticEvent::NotificationFailed);
+                }
+                let failed_at = attempted.then(|| chrono::Utc::now().timestamp_millis());
+                if release_unsent_reminder(&server.state_mgr, &claim, failed_at) {
+                    let _ = save_state_or_notify(&server.state_mgr, &server.app_handle);
+                }
+            }
+        });
     }
 
     if save_result.is_err() {
@@ -409,6 +439,33 @@ async fn handle_event(
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
     StatusCode::OK
+}
+
+/// Called only after dispatch releases the monitoring lock. A cancelled
+/// worker must not undo a newer claim or recreate a deleted work block.
+fn release_unsent_reminder(
+    state_mgr: &StateManager,
+    claim: &ReminderClaim,
+    failed_at: Option<i64>,
+) -> bool {
+    let mut state = state_mgr.state.lock().unwrap();
+    let Some(session) = state.current_session.as_mut() else {
+        return false;
+    };
+    if session.start_time != claim.session_start
+        || session.last_reminder_time != Some(claim.claimed_at)
+    {
+        return false;
+    }
+
+    // Pause/disconnect restores the original cooldown. An explicit OS error
+    // backs off for one minute, then waits for another eligible reply.
+    session.last_reminder_time = claim.previous_last;
+    session.reminder_cooldown_until = failed_at
+        .map(|at| at.saturating_add(60_000))
+        .max(claim.previous_cooldown);
+    state_mgr.mark_dirty();
+    true
 }
 
 /// Persist pending state and report a runtime disk failure to the user once.
@@ -523,7 +580,7 @@ pub fn send_notification(app: &AppHandle, title: &str, body: &str) {
     });
 }
 
-/// Fatigue reminders and summaries must recheck consent inside the worker,
+/// Session summaries also recheck consent inside the worker,
 /// immediately before submitting to macOS. Setup and test notices are separate.
 pub fn send_monitoring_notification(
     app: &AppHandle,
@@ -543,7 +600,9 @@ pub fn send_monitoring_notification(
     });
 }
 
-fn send_notification_now(app: &AppHandle, title: &str, body: &str) {
+/// Success means the OS accepted the request, not that a banner was seen.
+/// Dismissal and Focus mode must never trigger retries.
+pub(crate) fn send_notification_now(app: &AppHandle, title: &str, body: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
         let result = mac_notification_sys::Notification::default()
@@ -562,8 +621,11 @@ fn send_notification_now(app: &AppHandle, title: &str, body: &str) {
                     }
                 });
             }
-            Ok(_) => log::info!("notification dismissed: {title}"),
-            Err(e) => log::error!("notification failed: {title}: {e}"),
+            Ok(_) => log::info!("notification submitted: {title}"),
+            Err(e) => {
+                log::error!("notification failed: {title}: {e}");
+                return false;
+            }
         }
     }
 
@@ -571,9 +633,13 @@ fn send_notification_now(app: &AppHandle, title: &str, body: &str) {
     {
         match app.notification().builder().title(title).body(body).show() {
             Ok(_) => log::info!("notification dispatched: {}", title),
-            Err(e) => log::error!("notification failed: {}: {}", title, e),
+            Err(e) => {
+                log::error!("notification failed: {}: {}", title, e);
+                return false;
+            }
         }
     }
+    true
 }
 
 /// Bind the notification system to our app bundle identifier once at startup.
@@ -606,6 +672,53 @@ pub fn format_duration(minutes: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_first_notification_can_be_claimed_again_only_after_backoff() {
+        let manager = StateManager::with_data_dir("unused-reminder-test".into());
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.monitoring_enabled = true;
+            state.monitoring_configured = true;
+            state.current_session = Some(crate::state::SessionState {
+                continuous_active_ms: 45 * 60_000,
+                ..Default::default()
+            });
+        }
+        let claim = claim_fatigue_reminder(&manager, manager.monitoring_generation()).unwrap();
+        let failed_at = claim.claimed_at + 10;
+        assert!(release_unsent_reminder(&manager, &claim, Some(failed_at)));
+        assert!(crate::rules::check_fatigue_at(&manager, failed_at + 59_999, 12).is_none());
+        assert!(crate::rules::check_fatigue_at(&manager, failed_at + 60_000, 12).is_some());
+    }
+
+    #[test]
+    fn cancelled_notification_restores_only_its_own_reservation() {
+        let manager = StateManager::with_data_dir("unused-cancel-test".into());
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.monitoring_enabled = true;
+            state.monitoring_configured = true;
+            state.current_session = Some(crate::state::SessionState {
+                start_time: 1,
+                continuous_active_ms: 240 * 60_000,
+                last_reminder_time: Some(100),
+                reminder_cooldown_until: Some(200),
+                ..Default::default()
+            });
+        }
+        let claim = claim_fatigue_reminder(&manager, manager.monitoring_generation()).unwrap();
+        assert!(release_unsent_reminder(&manager, &claim, None));
+        assert!(!release_unsent_reminder(&manager, &claim, None));
+        let mut state = manager.state.lock().unwrap();
+        let session = state.current_session.as_mut().unwrap();
+        assert_eq!(session.last_reminder_time, Some(100));
+        assert_eq!(session.reminder_cooldown_until, Some(200));
+        session.start_time += 1;
+        session.last_reminder_time = Some(claim.claimed_at);
+        drop(state);
+        assert!(!release_unsent_reminder(&manager, &claim, None));
+    }
 
     fn test_auth_token() -> crate::hook_install::AuthToken {
         let directory = std::env::temp_dir().join(format!(
@@ -716,7 +829,8 @@ mod tests {
             &authenticator,
             &HeaderMap::new(),
             &body,
-            now
+            now,
+            || panic!("unauthenticated event must not verify setup"),
         )
         .is_err());
         assert_eq!(manager.codex_signal_at(), None);
@@ -730,18 +844,49 @@ mod tests {
             &authenticator,
             &headers,
             &malformed,
-            now
+            now,
+            || panic!("malformed event must not verify setup"),
         )
         .is_err());
         assert_eq!(manager.codex_signal_at(), None);
 
         let headers = signature_headers(&token, "POST", "/event", &body);
-        assert!(
-            process_event_at(&manager, &enabled, &authenticator, &headers, &body, now)
-                .unwrap()
-                .is_none()
-        );
+        assert!(process_event_at(
+            &manager,
+            &enabled,
+            &authenticator,
+            &headers,
+            &body,
+            now,
+            || panic!("submit alone must not verify setup")
+        )
+        .unwrap()
+        .is_none());
         assert!(manager.codex_signal_at().is_some());
+        assert!(!manager.codex_connection_verified());
+        let stop = serde_json::to_vec(&codex_event_value(
+            "Stop",
+            "00000000000000000000000000000004",
+        ))
+        .unwrap();
+        let headers = signature_headers(&token, "POST", "/event", &stop);
+        assert!(process_event_at(
+            &manager,
+            &enabled,
+            &authenticator,
+            &headers,
+            &stop,
+            now,
+            || {
+                // Simulate Start racing the return of the setup response.
+                enabled.store(true, Ordering::Release);
+                manager.state.lock().unwrap().monitoring_enabled = true;
+            }
+        )
+        .unwrap()
+        .is_none());
+        assert!(enabled.swap(false, Ordering::AcqRel));
+        assert!(manager.codex_connection_verified());
         assert!(manager.state.lock().unwrap().current_session.is_none());
         assert!(manager
             .state
@@ -750,13 +895,20 @@ mod tests {
             .recent_terminal_receipts
             .is_empty());
         manager.reset_codex_signal();
+        assert!(!manager.codex_connection_verified());
         let legacy = event_body(now, "00000000000000000000000000000003");
         let headers = signature_headers(&token, "POST", "/event", &legacy);
-        assert!(
-            process_event_at(&manager, &enabled, &authenticator, &headers, &legacy, now)
-                .unwrap()
-                .is_none()
-        );
+        assert!(process_event_at(
+            &manager,
+            &enabled,
+            &authenticator,
+            &headers,
+            &legacy,
+            now,
+            || panic!("legacy events cannot verify Codex")
+        )
+        .unwrap()
+        .is_none());
         assert_eq!(manager.codex_signal_at(), None);
     }
 
@@ -994,6 +1146,7 @@ mod tests {
                 &headers,
                 &tampered,
                 now,
+                || {},
             ),
             Err(StatusCode::UNAUTHORIZED)
         ));
@@ -1018,6 +1171,7 @@ mod tests {
                     &headers,
                     &body,
                     now,
+                    || {},
                 ),
                 Err(StatusCode::UNAUTHORIZED)
             ));
@@ -1045,6 +1199,7 @@ mod tests {
                     &headers,
                     &body,
                     now,
+                    || {},
                 ),
                 Err(StatusCode::UNAUTHORIZED)
             ));
@@ -1060,6 +1215,7 @@ mod tests {
             &headers,
             &body,
             now,
+            || {},
         )
         .unwrap()
         .is_some());
@@ -1071,6 +1227,7 @@ mod tests {
                 &headers,
                 &body,
                 now,
+                || {},
             ),
             Err(StatusCode::UNAUTHORIZED)
         ));

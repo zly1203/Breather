@@ -1,9 +1,11 @@
 use crate::state::{
     projected_continuous_active_ms, projected_today_active_ms, AppState, SessionState,
-    StateManager, BASELINE_CHECKIN_MS,
+    StateManager, MAX_RECENT,
 };
 use chrono::{Local, Timelike};
 use rand::Rng;
+
+const NO_BREAK_BONUS: f64 = 20.0;
 
 // The fatigue-score model replaces the old 3-rule system.
 // A single score is computed from 5 dimensions, then compared against
@@ -29,7 +31,11 @@ impl FatigueBreakdown {
         if self.late_night && self.total > 0.0 {
             return FatigueReason::LateNight;
         }
-
+        // If duration dominates after three uninterrupted hours, use
+        // the more specific no-break copy instead of generic long-session text.
+        if self.break_debt >= NO_BREAK_BONUS {
+            return FatigueReason::NoBreaks;
+        }
         let scores = [
             (FatigueReason::LongSession, self.session),
             (FatigueReason::LongDay, self.cumulative),
@@ -135,12 +141,23 @@ fn compute_fatigue_from_state(state: &AppState, now_ms: i64, hour: u32) -> Fatig
     }
 }
 
+const DENSITY_WINDOW_MS: i64 = 10 * 60_000;
+
 /// Density acceleration: compare prompt rate in the last 10 minutes
 /// vs the 10 minutes before that. Rising rate = possible anxiety loop.
 /// Tracks prompt submissions, not completions or tool calls.
 /// Wider window (10 min) smooths out noise from low prompt counts.
 fn compute_density_acceleration(interactions: &[i64], now: i64) -> f64 {
-    let window_ms: i64 = 10 * 60 * 1000; // 10 minutes
+    let window_ms = DENSITY_WINDOW_MS;
+    // At high volume the bounded history can truncate the older window.
+    // An incomplete denominator is not evidence of acceleration.
+    if interactions.len() >= MAX_RECENT
+        && interactions
+            .first()
+            .is_some_and(|t| now.saturating_sub(*t) < 2 * window_ms)
+    {
+        return 0.0;
+    }
 
     let recent = interactions
         .iter()
@@ -182,6 +199,11 @@ fn compute_density_acceleration(interactions: &[i64], now: i64) -> f64 {
 
 /// Break debt: based on time since last real break and break quality.
 fn compute_break_debt(session: &SessionState, continuous_active_ms: u64) -> f64 {
+    // A real break resets continuous time, so the continuous clock alone
+    // tells us if there has been no recovery for over three hours.
+    if continuous_active_ms > 180 * 60_000 {
+        return NO_BREAK_BONUS;
+    }
     let break_duration_min = session
         .last_break_duration_ms
         .map(|duration| duration.max(0) as f64 / 60_000.0)
@@ -193,8 +215,6 @@ fn compute_break_debt(session: &SessionState, continuous_active_ms: u64) -> f64 
         -15.0 // Good recent break, big relief
     } else if break_duration_min >= 5.0 && time_since_break_min < 120.0 {
         -5.0 // Decent break, some relief
-    } else if break_duration_min < 5.0 && time_since_break_min > 180.0 {
-        20.0 // No real break and long continuous work
     } else {
         0.0
     }
@@ -248,18 +268,15 @@ fn is_natural_pause(interactions: &[i64], now: i64) -> bool {
 // ── Anti-habituation: Jittered Cooldown ──────────────────────────────
 
 /// Minimum cooldown between reminders, with ±15% jitter.
-/// Base cooldown scales with intensity: Less = 30 min, More = 15 min.
+/// Base cooldown scales with intensity: Less = 45 min, More = 30 min.
 fn jittered_cooldown_ms(intensity: u8) -> i64 {
-    let t = (intensity.clamp(1, 100) as f64 - 1.0) / 99.0;
-    let base_min = lerp(30.0, 15.0, t);
-    let jitter = rand::thread_rng().gen_range(-0.15..0.15);
-    let cooldown_min = base_min * (1.0 + jitter);
-    (cooldown_min * 60_000.0) as i64
+    let factor = rand::thread_rng().gen_range(0.85..1.15);
+    (base_cooldown_ms(intensity) as f64 * factor) as i64
 }
 
 fn base_cooldown_ms(intensity: u8) -> i64 {
     let t = (intensity.clamp(1, 100) as f64 - 1.0) / 99.0;
-    (lerp(30.0, 15.0, t) * 60_000.0) as i64
+    (lerp(45.0, 30.0, t) * 60_000.0) as i64
 }
 
 fn passes_natural_pause_gate(total: f64, threshold: f64, in_pause: bool) -> bool {
@@ -272,7 +289,7 @@ fn passes_natural_pause_gate(total: f64, threshold: f64, in_pause: bool) -> bool
 
 /// Check whether a reminder should fire. Returns the fatigue trigger if so.
 /// Two paths can trigger a reminder:
-///   1. Baseline check-in: guaranteed first reminder at ~45 min if none sent yet.
+///   1. Gentle check-ins for continuous work with ongoing interaction.
 ///   2. Fatigue-driven: score exceeds threshold (severity scales with ratio).
 ///
 /// Both share the same cooldown. they never stack.
@@ -295,13 +312,9 @@ pub fn check_fatigue_at(
 fn evaluate_fatigue_reminder(state: &AppState, now_ms: i64, hour: u32) -> Option<FatigueTrigger> {
     let session = state.current_session.as_ref()?;
     let intensity = state.intensity;
-    let session_minutes = projected_continuous_active_ms(session, now_ms) as f64 / 60_000.0;
-
-    // A new/resumed batch normally gets one complete turn of grace. Do not let
-    // continuously overlapping Claude windows extend that grace forever: the
-    // original 45-minute baseline remains the hard upper bound.
-    let baseline_minutes = BASELINE_CHECKIN_MS as f64 / 60_000.0;
-    if session.suppress_reminders_until_idle && session_minutes < baseline_minutes {
+    let continuous_ms = projected_continuous_active_ms(session, now_ms);
+    let reached_boundary = continuous_ms >= session.check_in_boundary_ms(intensity);
+    if session.suppress_reminders_until_idle && !reached_boundary {
         return None;
     }
 
@@ -316,34 +329,34 @@ fn evaluate_fatigue_reminder(state: &AppState, now_ms: i64, hour: u32) -> Option
         return None;
     }
 
-    // ── Path 1: Baseline check-in ───────────────────────────────────
-    // If no reminder has been sent this session and we've passed 45 min,
-    // send a gentle check-in so the user knows the app is paying attention.
-    // After this, enforce a 30-min cooldown before any fatigue-driven reminder.
-    if session.last_reminder_time.is_none() && session_minutes >= baseline_minutes {
-        return Some(FatigueTrigger {
-            severity: Severity::Moderate,
-            reason: FatigueReason::LongSession,
-        });
-    }
-
-    // If last reminder was the baseline, enforce 30-min cooldown regardless of slider.
-    if let Some(last) = session.last_reminder_time {
+    let check_in_due = if let Some(last) = session.last_reminder_time {
         let since_last = now_ms.saturating_sub(last);
-        let baseline_cooldown_ms: i64 = 30 * 60 * 1000;
-        if since_last < baseline_cooldown_ms && session_minutes < 80.0 {
-            // Still within baseline cooldown window (session < ~80 min).
-            // After 80 min the normal cooldown logic above already governs.
+        // Even on long days, a negative jitter must not make alerts pile up.
+        if since_last < 30 * 60_000 {
             return None;
         }
-    }
+        // Allow more breathing room after the first check-in. A real break
+        // restarts the continuous clock; time away cannot earn a reminder.
+        // Old parallel replies alone don't qualify for a gentle follow-up.
+        let follow_up = SessionState::first_check_in_ms(intensity) + 10 * 60_000;
+        continuous_ms >= follow_up
+            && since_last >= follow_up as i64
+            && session.recent_interactions.last().is_some_and(|t| {
+                *t > last && (0..=DENSITY_WINDOW_MS).contains(&now_ms.saturating_sub(*t))
+            })
+    } else {
+        reached_boundary
+    };
 
-    // ── Path 2: Fatigue-driven ──────────────────────────────────────
+    // Prefer a real fatigue signal over generic check-in text.
     let breakdown = compute_fatigue_from_state(state, now_ms, hour);
     let threshold = threshold_from_intensity(intensity);
 
     if breakdown.total < threshold {
-        return None;
+        return check_in_due.then_some(FatigueTrigger {
+            severity: Severity::Moderate,
+            reason: FatigueReason::LongSession,
+        });
     }
     if !passes_natural_pause_gate(breakdown.total, threshold, true) {
         return None;
@@ -358,6 +371,16 @@ fn evaluate_fatigue_reminder(state: &AppState, now_ms: i64, hour: u32) -> Option
     Some(FatigueTrigger { severity, reason })
 }
 
+/// Keep only enough information for a cancelled or failed submission to
+/// release its own reservation without overwriting a newer reminder.
+pub struct ReminderClaim {
+    pub trigger: FatigueTrigger,
+    pub claimed_at: i64,
+    pub session_start: i64,
+    pub previous_last: Option<i64>,
+    pub previous_cooldown: Option<i64>,
+}
+
 /// Atomically decide and reserve a reminder before releasing the state lock.
 /// Concurrent Stop requests can therefore yield at most one claim.
 pub fn claim_fatigue_reminder_at(
@@ -365,7 +388,7 @@ pub fn claim_fatigue_reminder_at(
     now_ms: i64,
     hour: u32,
     generation: u64,
-) -> Option<FatigueTrigger> {
+) -> Option<ReminderClaim> {
     let mut state = state_mgr.state.lock().unwrap();
     // A Stop may have been accepted immediately before an explicit Pause or
     // Disconnect acquired this same lock. Recheck durable consent while
@@ -380,13 +403,18 @@ pub fn claim_fatigue_reminder_at(
     let trigger = evaluate_fatigue_reminder(&state, now_ms, hour)?;
     let cooldown_until = now_ms.saturating_add(jittered_cooldown_ms(state.intensity));
     let session = state.current_session.as_mut()?;
-    session.last_reminder_time = Some(now_ms);
-    session.reminder_cooldown_until = Some(cooldown_until);
+    let claim = ReminderClaim {
+        trigger,
+        claimed_at: now_ms,
+        session_start: session.start_time,
+        previous_last: session.last_reminder_time.replace(now_ms),
+        previous_cooldown: session.reminder_cooldown_until.replace(cooldown_until),
+    };
     state_mgr.mark_dirty();
-    Some(trigger)
+    Some(claim)
 }
 
-pub fn claim_fatigue_reminder(state_mgr: &StateManager, generation: u64) -> Option<FatigueTrigger> {
+pub fn claim_fatigue_reminder(state_mgr: &StateManager, generation: u64) -> Option<ReminderClaim> {
     let now = Local::now();
     claim_fatigue_reminder_at(state_mgr, now.timestamp_millis(), now.hour(), generation)
 }
@@ -548,35 +576,40 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_first_batch_grace_cannot_hide_the_forty_five_minute_baseline() {
-        const NOW: i64 = 20_000_000;
-        let before = manager_with_session(SessionState {
-            continuous_active_ms: 45 * 60 * 1000 - 1,
-            active_ms: 45 * 60 * 1000 - 1,
-            suppress_reminders_until_idle: true,
-            ..SessionState::default()
-        });
-        assert!(check_fatigue_at(&before, NOW, 12).is_none());
+    fn first_check_in_moves_earlier_with_each_slider_step() {
+        let mut session = SessionState::default();
+        for level in 1..100 {
+            assert!(session.check_in_boundary_ms(level) > session.check_in_boundary_ms(level + 1));
+        }
+        session.last_reminder_time = Some(1);
+        for level in [1, 50, 100] {
+            assert_eq!(session.check_in_boundary_ms(level), 45 * 60_000);
+        }
+    }
 
-        let at = manager_with_session(SessionState {
-            continuous_active_ms: 45 * 60 * 1000,
-            active_ms: 45 * 60 * 1000,
-            suppress_reminders_until_idle: true,
-            ..SessionState::default()
-        });
-        assert!(check_fatigue_at(&at, NOW, 12).is_some());
+    #[test]
+    fn high_fatigue_can_still_trigger_before_the_first_check_in() {
+        let now = Local::now();
+        let manager = manager_with_session(session_with_continuous_ms(10 * 60_000));
+        manager.set_intensity(100);
+        let mut state = manager.state.lock().unwrap();
+        state.today.date = now.format("%Y-%m-%d").to_string();
+        state.today.active_ms = 600 * 60_000;
+        let trigger = evaluate_fatigue_reminder(&state, now.timestamp_millis(), 12).unwrap();
+        assert_eq!(trigger.reason, FatigueReason::LongDay);
     }
 
     #[test]
     fn event_pipeline_honors_grace_but_reaches_baseline_with_overlapping_windows() {
         const START: i64 = 1_750_000_000_000;
 
-        let build_overlapping = |stop_at: i64| {
+        let build_overlapping = |level: u8, duration: i64| {
             let manager = StateManager::with_data_dir(PathBuf::from("unused-overlap-test"));
             {
                 let mut state = manager.state.lock().unwrap();
                 state.monitoring_configured = true;
                 state.monitoring_enabled = true;
+                state.intensity = level;
             }
             manager.record_event_at(
                 ActivityEventKind::UserPromptSubmit,
@@ -588,35 +621,118 @@ mod tests {
                 ActivityEventKind::UserPromptSubmit,
                 Some("source-b"),
                 Some("turn-b"),
-                START + 20 * 60_000,
+                START + duration / 3,
             );
             manager.record_event_at(
                 ActivityEventKind::UserPromptSubmit,
                 Some("source-c"),
                 Some("turn-c"),
-                START + 40 * 60_000,
+                START + duration * 2 / 3,
             );
             let outcome = manager.record_event_at(
                 ActivityEventKind::Stop,
-                Some("source-b"),
-                Some("turn-b"),
-                stop_at,
+                Some("source-c"),
+                Some("turn-c"),
+                START + duration,
             );
             (manager, outcome)
         };
 
-        let (_before, before_outcome) = build_overlapping(START + 45 * 60_000 - 1);
-        assert!(!before_outcome.should_check_fatigue);
+        for (level, minutes) in [(100, 25), (50, 45), (1, 60)] {
+            let duration = minutes * 60_000;
+            let (before, outcome) = build_overlapping(level, duration - 1);
+            assert!(!outcome.should_check_fatigue, "early at level {level}");
+            assert!(check_fatigue_at(&before, START + duration - 1, 12).is_none());
 
-        let (at, at_outcome) = build_overlapping(START + 45 * 60_000);
-        assert!(at_outcome.should_check_fatigue);
-        assert!(claim_fatigue_reminder_at(
-            &at,
-            START + 45 * 60_000,
-            12,
-            at.monitoring_generation()
-        )
-        .is_some());
+            let (at, outcome) = build_overlapping(level, duration);
+            assert!(outcome.should_check_fatigue, "late at level {level}");
+            let claim =
+                claim_fatigue_reminder_at(&at, START + duration, 12, at.monitoring_generation())
+                    .unwrap();
+            assert_eq!(claim.trigger.reason, FatigueReason::LongSession);
+            assert_eq!(claim.trigger.severity, Severity::Moderate);
+        }
+    }
+
+    #[test]
+    fn slider_changes_apply_to_the_first_check_in_but_do_not_rearm_it() {
+        const NOW: i64 = 1_750_000_000_000;
+        let manager = manager_with_session(SessionState {
+            start_time: NOW - 30 * 60_000,
+            continuous_active_ms: 30 * 60_000,
+            active_ms: 30 * 60_000,
+            last_all_idle_at: Some(NOW),
+            ..SessionState::default()
+        });
+        assert!(check_fatigue_at(&manager, NOW, 12).is_none());
+        manager.set_intensity(100);
+        assert!(
+            claim_fatigue_reminder_at(&manager, NOW, 12, manager.monitoring_generation()).is_some()
+        );
+
+        // A short break resets continuous work, not the work block. Even past
+        // cooldown, another 25 minutes of light work isn't a new first check-in.
+        manager.set_intensity(1);
+        manager.set_intensity(100);
+        manager.record_event_at(
+            ActivityEventKind::UserPromptSubmit,
+            Some("source"),
+            Some("turn"),
+            NOW + 6 * 60_000,
+        );
+        let end = NOW + 31 * 60_000;
+        let stop =
+            manager.record_event_at(ActivityEventKind::Stop, Some("source"), Some("turn"), end);
+        assert!(!stop.should_check_fatigue, "preserve post-break grace");
+        assert!(check_fatigue_at(&manager, end, 12).is_none());
+    }
+
+    #[test]
+    fn steady_work_gets_a_gentle_follow_up_at_the_selected_pace() {
+        const START: i64 = 1_750_000_000_000;
+        for (level, expected) in [(100, [25, 60]), (50, [45, 100]), (1, [60, 130])] {
+            let manager = manager_with_session(SessionState::default());
+            manager.state.lock().unwrap().current_session = None;
+            manager.set_intensity(level);
+            let mut hits = Vec::new();
+            for minute in (5..=expected[1]).step_by(5) {
+                let id = minute.to_string();
+                let end = START + minute * 60_000;
+                manager.record_event_at(
+                    ActivityEventKind::UserPromptSubmit,
+                    Some("a"),
+                    Some(&id),
+                    end - 5 * 60_000,
+                );
+                let stop =
+                    manager.record_event_at(ActivityEventKind::Stop, Some("a"), Some(&id), end);
+                if stop.should_check_fatigue
+                    && claim_fatigue_reminder_at(&manager, end, 14, manager.monitoring_generation())
+                        .is_some()
+                {
+                    hits.push(minute);
+                }
+            }
+            assert_eq!(hits, expected);
+        }
+    }
+
+    #[test]
+    fn background_replies_and_time_away_do_not_earn_a_gentle_follow_up() {
+        const NOW: i64 = 1_750_000_000_000;
+        let manager = manager_with_session(SessionState {
+            last_reminder_time: Some(NOW - 40 * 60_000),
+            continuous_active_ms: 65 * 60_000,
+            recent_interactions: vec![NOW - DENSITY_WINDOW_MS - 1],
+            ..SessionState::default()
+        });
+        manager.set_intensity(100);
+        let mut state = manager.state.lock().unwrap();
+        assert!(evaluate_fatigue_reminder(&state, NOW, 14).is_none());
+        let session = state.current_session.as_mut().unwrap();
+        session.recent_interactions.push(NOW - 1);
+        session.continuous_active_ms = 10 * 60_000;
+        assert!(evaluate_fatigue_reminder(&state, NOW, 14).is_none());
     }
 
     #[test]
@@ -690,6 +806,49 @@ mod tests {
         session.last_break_duration_ms = Some(5 * 60 * 1000 - 1);
         assert_eq!(compute_break_debt(&session, 180 * 60 * 1000), 0.0);
         assert_eq!(compute_break_debt(&session, 180 * 60 * 1000 + 1), 20.0);
+    }
+
+    #[test]
+    fn long_work_restores_break_debt_and_respects_the_minimum_gap() {
+        const NOW: i64 = 1_750_000_000_000;
+        for previous_break in [None, Some(15 * 60_000)] {
+            let manager = manager_with_session(SessionState {
+                last_break_duration_ms: previous_break,
+                continuous_active_ms: 181 * 60_000,
+                last_reminder_time: Some(NOW - 30 * 60_000),
+                reminder_cooldown_until: Some(NOW - 2 * 60_000),
+                ..SessionState::default()
+            });
+            manager.set_intensity(100);
+            assert!(check_fatigue_at(&manager, NOW - 1, 14).is_none());
+            assert_eq!(
+                check_fatigue_at(&manager, NOW, 14).unwrap().reason,
+                FatigueReason::NoBreaks
+            );
+            assert_eq!(
+                check_fatigue_at(&manager, NOW, 23).unwrap().reason,
+                FatigueReason::LateNight
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_submission_history_never_invents_acceleration() {
+        const NOW: i64 = 1_750_000_000_000;
+        let manager = manager_with_session(SessionState::default());
+        for n in 0..90 {
+            let t = NOW - 2 * DENSITY_WINDOW_MS + n * DENSITY_WINDOW_MS / 45;
+            let source = format!("project-{}", n % 3);
+            let turn = n.to_string();
+            manager.record_event_at(
+                ActivityEventKind::UserPromptSubmit,
+                Some(&source),
+                Some(&turn),
+                t,
+            );
+            manager.record_event_at(ActivityEventKind::Stop, Some(&source), Some(&turn), t + 1);
+        }
+        assert_eq!(compute_fatigue_at(&manager, NOW, 14).density, 0.0);
     }
 
     #[test]

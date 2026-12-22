@@ -6,29 +6,39 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please do not paste prompts, model responses, transcripts, project paths, access tokens, or provider configuration files. A diagnostics export is safer when available.
+        This report is public. Do not paste prompts, replies, transcripts, project paths, credentials, or configuration files. For security issues use the private contact in SECURITY.md.
   - type: input
     id: version
     attributes:
-      label: Breather version
-      description: Find this under Help or in the diagnostics report.
-      placeholder: 0.2.0
+      label: Breather version and build
+      description: Copy the full number from Help or diagnostics. Older builds may only show a version.
+      placeholder: 0.2.0+gh12900500123.1
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      description: From About This Mac, enter just the version number, not your serial number.
+      placeholder: "26.1"
     validations:
       required: true
   - type: dropdown
-    id: macos
+    id: codex_surface
     attributes:
-      label: macOS version family
+      label: Where did you use Codex?
       options:
-        - macOS 15
-        - macOS 14
-        - macOS 13
-        - macOS 12
-        - macOS 11
-        - macOS 10.15
+        - Desktop local task
+        - Terminal (CLI)
         - Other or unknown
+        - Not installed
     validations:
       required: true
+  - type: input
+    id: codex_version
+    attributes:
+      label: Codex version (if known)
+      description: Enter only the version number, not a terminal log or screenshot.
   - type: dropdown
     id: architecture
     attributes:

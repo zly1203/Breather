@@ -263,6 +263,39 @@ test("transient read failures preserve last good fields, but a confirmed empty s
   assert.equal(ui.element("today-value").textContent, "—");
 });
 
+test("the desktop's empty-session response clears the last activity without resetting today", async () => {
+  const ui = createUi();
+  await ui.flush();
+  ui.runTimers(300);
+  assert.equal(ui.element("blob-container").innerHTML, "fresh");
+
+  ui.backend.session = { active: false, character: "idle" };
+  await ui.call("refresh()");
+  ui.runTimers(300);
+  assert.equal(ui.element("session-value").textContent, "—");
+  assert.equal(ui.element("interactions-value").textContent, "—");
+  assert.equal(ui.element("blob-container").innerHTML, "calm");
+  assert.equal(ui.element("today-value").textContent, "22m");
+  assert.equal(ui.element("monitoring-status").textContent, "Monitoring");
+});
+
+test("malformed session responses leave the last good reading and illustration intact", async () => {
+  const ui = createUi();
+  await ui.flush();
+  for (const invalid of [
+    undefined, {}, { active: false }, { duration_minutes: 3 },
+    { duration_minutes: -1, interaction_count: 9, character: "tired" },
+    { duration_minutes: 3, interaction_count: "9", character: "tired" },
+  ]) {
+    ui.backend.session = invalid;
+    await ui.call("refresh()");
+    ui.runTimers(300);
+    assert.equal(ui.element("session-value").textContent, "12m");
+    assert.equal(ui.element("interactions-value").textContent, "6");
+    assert.equal(ui.element("blob-container").innerHTML, "fresh");
+  }
+});
+
 test("refreshes coalesce and an old response cannot paint over a newer pause", async () => {
   const ui = createUi();
   await ui.flush();
@@ -504,7 +537,7 @@ test("a previously enabled monitor waits neutrally for Codex without claiming se
   await ui.flush();
   assert.equal(ui.element("support-monitoring").textContent, "Waiting for Codex");
   assert.equal(ui.element("support-codex").textContent, "Waiting for Codex");
-  assert.match(ui.element("support-feedback").textContent, /Send a message in Codex\. If no signal arrives, check Settings → Hooks/);
+  assert.match(ui.element("support-feedback").textContent, /local Codex task and wait for the reply.*Settings → Hooks/);
   assert.doesNotMatch(ui.element("support-feedback").textContent, /review Breather/);
   assert.equal(ui.element("toggle-monitoring").disabled, false, "previously enabled monitoring remains pausable");
   assert.equal(ui.element("disconnect-codex").disabled, false, "review can be declined by disconnecting");
@@ -585,7 +618,8 @@ test("Connect Codex ends at Ready to start until the user explicitly starts with
   assertReadyToConnect(ui);
   await ui.element("connect-codex").dispatch("click");
   assert.equal(ui.element("connection-card").hidden, false);
-  assert.match(html, /class="connection-steps".*?click Start monitoring.*?<\/ol>/s);
+  assert.match(html, /Trust only \.breather\/codex\.sh \(4 hooks\)/);
+  assert.match(html, /class="connection-steps".*?local Codex task.*?After the reply, click Start monitoring.*?<\/ol>/s);
   assert.equal(ui.element("activity-card").hidden, true);
   assert.equal(ui.element("intensity-group").hidden, true);
   assert.equal(ui.element("start-monitoring").hidden, true);
@@ -994,6 +1028,122 @@ test("disconnecting Codex requires confirmation and does not call legacy provide
   assert.equal(ui.element("monitoring-status").textContent, "Codex connection · Paused");
 });
 
+test("a saved pause with leftover hooks offers retry without implying monitoring will restart", async () => {
+  const ui = createUi();
+  ui.handlers.set("disconnect_codex", () => {
+    Object.assign(ui.backend.monitoring, { enabled: false, setup: "disconnect_error" });
+    throw new Error("private system error");
+  });
+  ui.handlers.set("retry_monitoring_setup", () => { throw new Error("still blocked"); });
+  await ui.flush();
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  await ui.element("disconnect-codex").dispatch("click");
+  await ui.element("disconnect-codex").dispatch("click");
+  const feedback = ui.element("support-feedback");
+  assert.match(feedback.textContent, /paused.*remove its hooks.*Retry disconnect/);
+  assert.doesNotMatch(feedback.textContent, /wasn’t saved|turn back on|private/);
+  assert.equal(ui.element("disconnect-codex").disabled, true);
+  assert.equal(ui.element("repair-setup").textContent, "Retry disconnect");
+  await ui.element("repair-setup").dispatch("click");
+  assert.match(feedback.textContent, /remove its hooks.*Retry disconnect/);
+  assert.equal(ui.calls.filter(({ command }) => command === "retry_monitoring_setup").length, 1);
+});
+
+test("if disconnect could not save the pause, keep the restart warning across Help visits", async () => {
+  const ui = createUi();
+  ui.handlers.set("disconnect_codex", () => {
+    Object.assign(ui.backend.monitoring, { enabled: false, history: "write_pending" });
+    throw new Error("private system error");
+  });
+  await ui.flush();
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  await ui.element("disconnect-codex").dispatch("click");
+  await ui.element("disconnect-codex").dispatch("click");
+  assert.match(ui.element("support-feedback").textContent, /Still connected.*pause wasn’t saved/);
+  assert.equal(ui.element("monitoring-status").textContent, "Paused · Keep Breather open");
+  ui.element("close-support").dispatch("click");
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  assert.match(ui.element("support-feedback").textContent, /monitoring may turn back on/);
+});
+
+test("disconnect from an existing pause does not invent a restart risk", async () => {
+  const ui = createUi({ monitoring: { enabled: false } });
+  ui.handlers.set("disconnect_codex", () => {
+    ui.backend.monitoring.history = "write_pending";
+    throw new Error("private system error");
+  });
+  await ui.flush();
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  await ui.element("disconnect-codex").dispatch("click");
+  await ui.element("disconnect-codex").dispatch("click");
+  assert.match(ui.element("support-feedback").textContent, /Monitoring is still off/);
+  assert.doesNotMatch(ui.element("support-feedback").textContent, /wasn’t saved|turn back on|private/);
+});
+
+test("protected settings guide the user to Help instead of changing Codex hooks", async () => {
+  const ui = createUi({ monitoring: { enabled: false, setup: "error", history: "protected" } });
+  await ui.flush();
+  await ui.element("start-monitoring").dispatch("click");
+  await ui.flush();
+  assert.equal(ui.element("support-view").hidden, false);
+  assert.match(ui.element("support-feedback").textContent, /file access.*restart Breather/);
+  assert.equal(ui.element("disconnect-codex").disabled, true);
+  assert.equal(ui.element("repair-setup").disabled, true);
+  assert.equal(ui.calls.some(({ command }) => command === "retry_monitoring_setup"), false);
+  ui.backend.monitoring.history = "ready";
+  await ui.call("refresh()");
+  assert.doesNotMatch(ui.element("support-feedback").textContent, /restart Breather/);
+  assert.equal(ui.element("disconnect-codex").disabled, false);
+  assert.equal(ui.element("repair-setup").disabled, false);
+});
+
+test("Help copies only the public issue URL and falls back to selectable text", async () => {
+  const ui = createUi({ monitoring: { app_version: "0.2.0+gh12900500123.1" } });
+  await ui.flush();
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  assert.equal(ui.element("support-version").textContent, "v0.2.0+gh12900500123.1");
+  const count = ui.calls.length;
+  ui.call("window.navigator = { clipboard: { writeText: async text => { window.copied = text; } } }");
+  await ui.element("copy-feedback-link").dispatch("click");
+  assert.equal(ui.call("window.copied"), "https://github.com/zly1203/Breather/issues");
+  assert.match(ui.element("support-feedback").textContent, /Link copied.*public/);
+  ui.call("window.navigator = {}");
+  await ui.element("copy-feedback-link").dispatch("click");
+  assert.match(ui.element("support-feedback").textContent, /github\.com\/zly1203\/Breather\/issues/);
+  assert.equal(ui.calls.length, count);
+});
+
+test("test notification waits for acceptance and handles a later refusal without leaking the error", async () => {
+  const ui = createUi();
+  await ui.flush();
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  const result = deferred();
+  ui.handlers.set("test_notification", () => result.promise);
+  const button = ui.element("test-notification");
+  const feedback = ui.element("support-feedback");
+  const pending = button.dispatch("click");
+  await ui.flush();
+  assert.equal(button.disabled, true);
+  assert.equal(feedback.textContent, "Sending test…");
+  result.resolve();
+  await pending;
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, "Send another test");
+  assert.match(feedback.textContent, /Sent to macOS.*Focus/);
+  ui.handlers.set("test_notification", () => { throw new Error("private system error"); });
+  await button.dispatch("click");
+  assert.equal(button.textContent, "Test notification");
+  assert.equal(feedback.dataset.tone, "error");
+  assert.match(feedback.textContent, /System Settings → Notifications → Breather/);
+  assert.doesNotMatch(feedback.textContent, /private|Sent to macOS/);
+});
+
 test("Codex review instructions return when reopening Help and do not replace an action failure", async () => {
   const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
   await ui.flush();
@@ -1001,7 +1151,7 @@ test("Codex review instructions return when reopening Help and do not replace an
   await ui.flush();
   ui.handlers.set("test_notification", () => { throw new Error("unavailable"); });
   await ui.element("test-notification").dispatch("click");
-  assert.match(ui.element("support-feedback").textContent, /could not be completed/);
+  assert.match(ui.element("support-feedback").textContent, /Couldn’t send a test/);
   ui.element("close-support").dispatch("click");
   ui.element("open-support").dispatch("click");
   await ui.flush();

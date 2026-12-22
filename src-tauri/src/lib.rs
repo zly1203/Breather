@@ -98,9 +98,9 @@ fn hook_setup_status(outcome: &codex_install::InstallOutcome) -> HookSetupStatus
 }
 
 /// A written configuration is not proof that Codex has trusted or run a hook.
-/// Only a verified signal seen by this process can complete setup.
-fn observed_setup_status(setup: HookSetupStatus, signal_at: Option<i64>) -> HookSetupStatus {
-    if setup == HookSetupStatus::ReviewRequired && signal_at.is_some() {
+/// Require an authenticated Submit and Stop for the same turn in this run.
+fn observed_setup_status(setup: HookSetupStatus, verified: bool) -> HookSetupStatus {
+    if setup == HookSetupStatus::ReviewRequired && verified {
         HookSetupStatus::Ready
     } else {
         setup
@@ -241,7 +241,10 @@ fn get_monitoring_status(
     monitoring_status: tauri::State<'_, Arc<MonitoringStatus>>,
 ) -> MonitoringStatusResponse {
     let signal_at = state_mgr.codex_signal_at();
-    let setup = observed_setup_status(monitoring_status.hook_setup(), signal_at);
+    let setup = observed_setup_status(
+        monitoring_status.hook_setup(),
+        state_mgr.codex_connection_verified(),
+    );
     let tracking = is_tracking(&state_mgr.state.lock().unwrap());
     let preference = state_mgr.monitoring_preference();
     MonitoringStatusResponse {
@@ -250,7 +253,7 @@ fn get_monitoring_status(
         tracking,
         enabled: preference.enabled && !preference.disconnected,
         configured: preference.configured,
-        app_version: env!("CARGO_PKG_VERSION"),
+        app_version: env!("BREATHER_BUILD_VERSION"),
         last_signal_at: signal_at,
         history: history_health(state_mgr.persistence_health()),
     }
@@ -267,7 +270,7 @@ async fn enable_monitoring(
     let _lifecycle = monitoring_status.lifecycle.lock().await;
     ensure_monitoring_can_start(observed_setup_status(
         monitoring_status.hook_setup(),
-        state_mgr.codex_signal_at(),
+        state_mgr.codex_connection_verified(),
     ))
     .map_err(str::to_owned)?;
     monitoring_save_result(
@@ -323,6 +326,9 @@ async fn retry_monitoring_setup(
     diagnostics: tauri::State<'_, Arc<Diagnostics>>,
 ) -> Result<(), String> {
     let _lifecycle = monitoring_status.lifecycle.lock().await;
+    if !state_mgr.persistence_health().enabled {
+        return Err(MONITORING_PERSISTENCE_UNAVAILABLE.to_owned());
+    }
     let monitoring_status = monitoring_status.inner().clone();
     monitoring_status
         .begin_hook_setup()
@@ -388,6 +394,9 @@ async fn reconnect_codex(
     diagnostics: tauri::State<'_, Arc<Diagnostics>>,
 ) -> Result<(), String> {
     let _lifecycle = monitoring_status.lifecycle.lock().await;
+    if !state_mgr.persistence_health().enabled {
+        return Err(MONITORING_PERSISTENCE_UNAVAILABLE.to_owned());
+    }
     let preference = state_mgr.monitoring_preference();
     ensure_codex_can_reconnect(preference.disconnected, monitoring_status.hook_setup())
         .map_err(str::to_owned)?;
@@ -465,6 +474,9 @@ async fn disconnect_codex(
     diagnostics: tauri::State<'_, Arc<Diagnostics>>,
 ) -> Result<(), String> {
     let _lifecycle = monitoring_status.lifecycle.lock().await;
+    if !state_mgr.persistence_health().enabled {
+        return Err(MONITORING_PERSISTENCE_UNAVAILABLE.to_owned());
+    }
     let previous_setup = monitoring_status.hook_setup();
     monitoring_status
         .begin_hook_setup()
@@ -676,7 +688,12 @@ pub fn run() {
             // Reconcile an interrupted disconnect before claiming success so
             // a crash between saving intent and editing Codex settings cannot
             // leave a hidden active hook behind.
-            if monitoring_preference.disconnected {
+            if !state_mgr.codex_auto_setup_allowed() {
+                // No trustworthy connection preference: neither install nor
+                // remove hooks. Only explicit recovery may change this.
+                monitoring_status.set_hook_setup(HookSetupStatus::Error);
+                show_main_window(app.handle());
+            } else if monitoring_preference.disconnected {
                 let handle_for_disconnect = app.handle().clone();
                 let monitoring_status_for_disconnect = monitoring_status.clone();
                 let diagnostics_for_disconnect = diagnostics.clone();
@@ -729,7 +746,7 @@ pub fn run() {
                             server::send_notification(
                                 &handle_for_hook,
                                 "Finish Codex setup",
-                                "In Codex, open Settings > Hooks, review Breather, then send a message. Return here to start monitoring.",
+                                "In Codex, review Breather in Settings > Hooks. Send a message in a local project and wait for the reply, then return here to start.",
                             );
                             show_main_window(&handle_for_hook);
                         }
@@ -1124,13 +1141,13 @@ mod tests {
     }
 
     #[test]
-    fn codex_setup_requires_observed_signal_and_never_overrides_errors() {
+    fn codex_setup_requires_verified_turn_and_never_overrides_errors() {
         assert_eq!(
-            observed_setup_status(HookSetupStatus::ReviewRequired, None),
+            observed_setup_status(HookSetupStatus::ReviewRequired, false),
             HookSetupStatus::ReviewRequired
         );
         assert_eq!(
-            observed_setup_status(HookSetupStatus::ReviewRequired, Some(1)),
+            observed_setup_status(HookSetupStatus::ReviewRequired, true),
             HookSetupStatus::Ready
         );
         for setup in [
@@ -1140,7 +1157,7 @@ mod tests {
             HookSetupStatus::DisconnectError,
             HookSetupStatus::CodexNotFound,
         ] {
-            assert_eq!(observed_setup_status(setup, Some(1)), setup);
+            assert_eq!(observed_setup_status(setup, true), setup);
         }
     }
 

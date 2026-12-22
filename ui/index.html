@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Breather</title>
-  <link rel="stylesheet" href="style.css?v=21">
+  <link rel="stylesheet" href="style.css?v=22">
 </head>
 <body>
   <div class="container">
@@ -69,8 +69,8 @@
         <h1 class="connection-title" id="connection-title">Monitoring is off</h1>
         <p class="connection-copy" id="connection-copy" aria-live="polite">Breather never saves your chats.</p>
         <ol class="connection-steps">
-          <li>In Codex, open Settings → Hooks.<br>Trust the four .breather/codex.sh hooks.</li>
-          <li>Send a message in Codex.<br>Return here and click Start monitoring.</li>
+          <li>In Codex, open Settings → Hooks.<br>Trust only .breather/codex.sh (4 hooks).</li>
+          <li>Send a message in a local Codex task.<br>After the reply, click Start monitoring.</li>
         </ol>
         <div class="connection-actions">
           <button type="button" class="connection-cancel" id="open-codex-project"
@@ -97,6 +97,8 @@
           <h1 id="support-title">Help &amp; Diagnostics</h1>
           <p id="support-version">Breather</p>
         </div>
+        <button type="button" class="back-button" id="copy-feedback-link"
+          title="Copy the public GitHub Issues link">Copy feedback link</button>
       </div>
 
       <div class="support-status-card">
@@ -133,6 +135,6 @@
 
   </div>
   <script src="blob.js?v=12"></script>
-  <script src="app.js?v=22"></script>
+  <script src="app.js?v=23"></script>
 </body>
 </html>

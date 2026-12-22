@@ -20,6 +20,8 @@ fi
 
 node -e "const p=require('./package.json'); if (p.private !== true) throw new Error('package.json must remain private')"
 test -s LICENSE
+test -s INDIVIDUAL-USE.md
+test -s ui/fonts/OFL.txt
 grep -q '^license-file = "../LICENSE"$' src-tauri/Cargo.toml
 test -s package-lock.json
 test -s src-tauri/Cargo.lock

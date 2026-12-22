@@ -18,6 +18,7 @@ const dashboardView = document.getElementById("dashboard-view");
 const supportView = document.getElementById("support-view");
 const openSupportButton = document.getElementById("open-support");
 const closeSupportButton = document.getElementById("close-support");
+const copyFeedbackLinkButton = document.getElementById("copy-feedback-link");
 const supportVersion = document.getElementById("support-version");
 const supportMonitoring = document.getElementById("support-monitoring");
 const supportCodex = document.getElementById("support-codex");
@@ -49,9 +50,13 @@ let latestMonitoringState = null;
 let pauseNeedsPersistence = false;
 let intensityFeedbackTimer = null;
 const PAUSE_RESTART_WARNING = "Paused. Keep Breather open for now. If you quit and reopen it, monitoring may turn back on.";
-const CODEX_REVIEW_INSTRUCTIONS = "In Codex, open Settings → Hooks. Trust Breather’s hooks and send a message. Go back to click Start monitoring.";
-const CODEX_PROJECT_OPENED = "Project opened. Reload Hooks in Codex, then review Breather.";
-const CODEX_WAITING_INSTRUCTIONS = "Send a message in Codex. If no signal arrives, check Settings → Hooks.";
+const DISCONNECT_SAVE_FAILED = "Still connected. Paused for now, but the pause wasn’t saved. Keep Breather open.";
+const CODEX_REVIEW_INSTRUCTIONS = "Codex Settings → Hooks: trust only Breather’s four hooks. Message a local task. After the reply, click Start monitoring.";
+const CODEX_PROJECT_OPENED = "Reload Settings → Hooks. Trust only Breather’s four hooks. Send a local Codex message and wait for the reply.";
+const CODEX_WAITING_INSTRUCTIONS = "Send a message in a local Codex task and wait for the reply. Still waiting? Check Settings → Hooks.";
+const STORAGE_BLOCKED = "Breather can’t read your saved settings. Check local file access, then restart Breather.";
+const REMOVE_HOOKS_FAILED = "Monitoring is paused. Breather couldn’t remove its hooks. Click Retry disconnect.";
+const FEEDBACK_URL = "https://github.com/zly1203/Breather/issues";
 const CONNECTION_COPY = "Breather never saves your chats.";
 let onboardingComplete = false;
 let supportVisible = false;
@@ -95,6 +100,10 @@ function hasStorageIssue() {
   return ["write_pending", "protected"].includes(latestMonitoringState?.history);
 }
 
+function setupBlockedByStorage(status) {
+  return status?.setup === "error" && status.history === "protected";
+}
+
 function renderBlob() {
   const needsAttention = hasStorageIssue() ||
     ["error", "disconnect_error", "codex_not_found"].includes(latestMonitoringState?.setup);
@@ -122,7 +131,7 @@ function updateMonitoringStatus(status) {
   // retain this warning after an observed failed Pause in this UI.
   if (status?.enabled || status?.history === "ready") {
     pauseNeedsPersistence = false;
-    if (supportFeedback.textContent === PAUSE_RESTART_WARNING) {
+    if ([PAUSE_RESTART_WARNING, DISCONNECT_SAVE_FAILED].includes(supportFeedback.textContent)) {
       setSupportFeedback(status.enabled ? "Monitoring resumed." : "Breather will stay paused when reopened.", "ok");
     }
   }
@@ -237,7 +246,10 @@ function updateStartControl() {
 
   if (!showAction) return;
 
-  if (setup === "ready" && intensityLoaded) {
+  if (setupBlockedByStorage(latestMonitoringState)) {
+    startMonitoringButton.disabled = false;
+    startMonitoringButton.textContent = "Check local storage in Help";
+  } else if (setup === "ready" && intensityLoaded) {
     startMonitoringButton.disabled = false;
     startMonitoringButton.textContent = configured ? "Resume monitoring" : "Start monitoring";
   } else if (setup === "ready") {
@@ -267,6 +279,21 @@ function refresh() {
   return refreshPromise;
 }
 
+function renderSession(stats) {
+  // Desktop reports an ended session explicitly. Missing or partial readings
+  // are not a reset: keep the last complete stats and illustration together.
+  const empty = stats === null || (stats?.active === false && stats.character === "idle");
+  if (!empty && (
+    !Number.isSafeInteger(stats?.duration_minutes) || stats.duration_minutes < 0 ||
+    !Number.isSafeInteger(stats.interaction_count) || stats.interaction_count < 0 ||
+    !Object.prototype.hasOwnProperty.call(STATE_MAP, stats.character)
+  )) return;
+
+  updateBlob(empty ? null : stats);
+  sessionValueEl.textContent = empty ? "—" : formatMinutes(stats.duration_minutes);
+  interactionsValueEl.textContent = empty ? "—" : stats.interaction_count;
+}
+
 async function refreshUntilCurrent() {
   try {
     while (refreshRequested) {
@@ -281,17 +308,7 @@ async function refreshUntilCurrent() {
       // Do not briefly paint the older state after, for example, Pause.
       if (refreshRequested) continue;
 
-      // A failed read is not an empty session or a lost connection. Keep each
-      // last successful value, while a successful null still clears a session.
-      if (
-        session.status === "fulfilled" &&
-        (session.value === null || Number.isFinite(session.value?.duration_minutes))
-      ) {
-        const stats = session.value;
-        updateBlob(stats);
-        sessionValueEl.textContent = stats ? formatMinutes(stats.duration_minutes) : "—";
-        interactionsValueEl.textContent = stats ? stats.interaction_count : "—";
-      }
+      if (session.status === "fulfilled") renderSession(session.value);
       if (today.status === "fulfilled" && Number.isFinite(today.value)) {
         todayValueEl.textContent = today.value > 0 ? formatMinutes(today.value) : "—";
       }
@@ -392,7 +409,7 @@ function codexConnectionInstructions() {
 
 function renderSupportStatus(status) {
   if (status) {
-    supportVersion.textContent = `Breather ${status.app_version || ""}`.trim();
+    supportVersion.textContent = status.app_version ? `v${status.app_version}` : "Breather";
     supportMonitoring.textContent = !status.configured
       ? "Not started"
       : status.enabled
@@ -402,7 +419,7 @@ function renderSupportStatus(status) {
       checking: "Checking",
       ready: "Connected",
       disconnected: "Disconnected",
-      disconnect_error: "Disconnect needs attention",
+      disconnect_error: "Removal failed",
       codex_not_found: "Not found",
       review_required: "Waiting for Codex",
       error: "Needs attention",
@@ -425,12 +442,23 @@ function renderSupportStatus(status) {
         : status.setup === "disconnect_error"
           ? "Retry disconnect"
           : "Repair setup";
-    repairSetupButton.disabled = status.setup === "checking" || projectOpenInProgress;
+    const blocked = setupBlockedByStorage(status);
+    repairSetupButton.disabled = blocked || status.setup === "checking" || projectOpenInProgress;
     disconnectCodexButton.disabled =
+      blocked ||
       status.setup === "checking" ||
+      status.setup === "disconnect_error" ||
       status.setup === "disconnected" ||
       status.setup === "codex_not_found";
-    if (status.setup === "review_required" && !supportFeedback.textContent) {
+    if ((!blocked && supportFeedback.textContent === STORAGE_BLOCKED) ||
+        (status.setup !== "disconnect_error" && supportFeedback.textContent === REMOVE_HOOKS_FAILED)) {
+      setSupportFeedback("");
+    }
+    if (blocked && !supportFeedback.textContent) {
+      setSupportFeedback(STORAGE_BLOCKED, "error");
+    } else if (status.setup === "disconnect_error" && !supportFeedback.textContent) {
+      setSupportFeedback(REMOVE_HOOKS_FAILED, "error");
+    } else if (status.setup === "review_required" && !supportFeedback.textContent) {
       setSupportFeedback(codexConnectionInstructions());
     } else if (status.setup !== "review_required" &&
       [CODEX_REVIEW_INSTRUCTIONS, CODEX_WAITING_INSTRUCTIONS, CODEX_PROJECT_OPENED].includes(supportFeedback.textContent)) {
@@ -532,6 +560,16 @@ function armDestructiveButton(button, confirmationText) {
 openSupportButton.addEventListener("click", () => showSupport(true));
 closeSupportButton.addEventListener("click", () => showSupport(false));
 
+copyFeedbackLinkButton.addEventListener("click", async () => {
+  try {
+    await window.navigator.clipboard.writeText(FEEDBACK_URL);
+    setSupportFeedback("Link copied. GitHub issues are public. Leave out private details.", "ok");
+  } catch {
+    // Some webviews have no clipboard API. Keep the link selectable there.
+    setSupportFeedback(`Public feedback: ${FEEDBACK_URL}`);
+  }
+});
+
 toggleMonitoringButton.addEventListener("click", async () => {
   const enabled = !!latestMonitoringState?.enabled;
   if (!isMonitoringConfigured() || (!enabled && latestMonitoringState?.setup !== "ready")) return;
@@ -568,9 +606,10 @@ testNotificationButton.addEventListener("click", async () => {
     testNotificationButton,
     "Sending test…",
     () => invoke("test_notification"),
-    "Test sent. If it is hidden, check macOS Notification settings.",
+    "Sent to macOS. No banner? Check Focus and Notifications → Breather.",
+    "Couldn’t send a test. Check System Settings → Notifications → Breather.",
   );
-  if (succeeded) testNotificationButton.textContent = "Send another test";
+  testNotificationButton.textContent = succeeded ? "Send another test" : "Test notification";
 });
 
 repairSetupButton.addEventListener("click", () => {
@@ -594,6 +633,7 @@ repairSetupButton.addEventListener("click", () => {
         : retryingDisconnect
           ? "Codex disconnected. Monitoring remains paused."
           : "Codex setup is ready.",
+    retryingDisconnect ? REMOVE_HOOKS_FAILED : undefined,
   );
 });
 
@@ -656,15 +696,22 @@ disconnectCodexButton.addEventListener("click", async () => {
     return;
   }
   resetDestructiveButtons();
+  const wasEnabled = latestMonitoringState?.enabled;
   await runSupportAction(
     disconnectCodexButton,
     "Disconnecting Codex…",
     () => invoke("disconnect_codex"),
     "Codex disconnected. Your history was preserved.",
-    () =>
-      latestMonitoringState?.enabled === false
-        ? "Codex stayed connected, but monitoring is paused for this run. The pause was not saved."
-        : "Codex could not be disconnected safely.",
+    () => {
+      if (latestMonitoringState?.setup === "disconnect_error") return REMOVE_HOOKS_FAILED;
+      if (latestMonitoringState?.enabled === false && hasStorageIssue()) {
+        if (!wasEnabled) return "Couldn’t save the disconnect. Monitoring is still off.";
+        pauseNeedsPersistence = true;
+        updateMonitoringStatus(latestMonitoringState);
+        return DISCONNECT_SAVE_FAILED;
+      }
+      return "Codex could not be disconnected safely.";
+    },
   );
 });
 
@@ -745,6 +792,7 @@ connectCodexButton.addEventListener("click", () => {
 
 startMonitoringButton.addEventListener("click", async () => {
   if (startMonitoringButton.disabled || startMonitoringButton.hidden || supportVisible) return;
+  if (setupBlockedByStorage(latestMonitoringState)) return showSupport(true);
   const setup = latestMonitoringState?.setup;
   if (setup !== "ready") {
     if (!setup || setup === "checking" || setup === "review_required") return;

@@ -1,8 +1,8 @@
 [package]
 name = "vibe-break"
 version = "0.2.0"
-description = "Your AI coding guardian"
-authors = ["you"]
+description = "Gentle break reminders for local Codex sessions on macOS"
+authors = ["zly1203"]
 license-file = "../LICENSE"
 edition = "2021"
 rust-version = "1.88"

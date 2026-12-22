@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex,
 };
 
@@ -26,22 +26,16 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 /// How long before a session is considered stale (30 min).
 const STALE_MS: i64 = 30 * 60 * 1000;
-/// Max recent interactions to keep for density calculations.
-/// Need ~6 min of history for acceleration detection at high interaction rates.
-const MAX_RECENT: usize = 60;
+/// Bounded submission history shared by the two density windows.
+pub(crate) const MAX_RECENT: usize = 60;
 /// An idle gap this long is treated as a real restorative break. The work block
 /// remains open until STALE_MS so a short break does not fragment history.
 const RESTORATIVE_BREAK_MS: i64 = 5 * 60 * 1000;
-/// A missing Stop must never make the activity clock run forever. Claude turns
-/// longer than this are conservatively capped and their receipt can arrive
-/// later without corrupting the timeline.
+/// A missing Stop must never make the activity clock run forever.
 const MAX_TURN_MS: i64 = 30 * 60 * 1000;
 const MAX_IN_FLIGHT: usize = 64;
 const MAX_EVENT_RECEIPTS: usize = 256;
 const FALLBACK_DEDUPE_MS: i64 = 1_000;
-/// Preserve the product's original first gentle check-in, and use the same
-/// boundary to prevent a multi-window first-batch grace from lasting forever.
-pub(crate) const BASELINE_CHECKIN_MS: u64 = 45 * 60 * 1000;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
@@ -78,6 +72,10 @@ pub struct SessionState {
     pub continuous_active_ms: u64,
     pub active_segment_started_at: Option<i64>,
     pub in_flight: Vec<InFlightTurn>,
+    /// A final timed-out turn can still provide a natural delivery point
+    /// before a real break. Never restart its clock or persist this ticket.
+    #[serde(skip)]
+    pub(crate) capped_turn: Option<InFlightTurn>,
     pub last_all_idle_at: Option<i64>,
     pub last_break_duration_ms: Option<i64>,
     /// A resumed/new batch gets one complete turn without a reminder. This is
@@ -88,6 +86,30 @@ pub struct SessionState {
     /// update the state file without silently erasing them.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl SessionState {
+    /// Overlapping turns can keep the first batch busy indefinitely. Both
+    /// Stop handling and scoring end that grace at the same check-in boundary.
+    pub(crate) fn check_in_boundary_ms(&self, intensity: u8) -> u64 {
+        if self.last_reminder_time.is_some() {
+            return 45 * 60_000;
+        }
+        Self::first_check_in_ms(intensity)
+    }
+
+    pub(crate) fn first_check_in_ms(intensity: u8) -> u64 {
+        const LESS: u64 = 60 * 60_000;
+        const DEFAULT: u64 = 45 * 60_000;
+        const MORE: u64 = 25 * 60_000;
+
+        let level = u64::from(intensity.clamp(1, 100));
+        if level <= 50 {
+            LESS - (LESS - DEFAULT) * (level - 1) / 49
+        } else {
+            DEFAULT - (DEFAULT - MORE) * (level - 50) / 50
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +175,9 @@ pub struct AppState {
     /// silently reinstall its Claude hooks on the next launch.
     pub claude_disconnected: bool,
     pub codex_disconnected: bool,
+    /// Quarantined state cannot tell us whether the user disconnected.
+    /// Only an explicit repair or disconnect can authorize hook edits again.
+    pub codex_recovery_required: bool,
     /// Bounded terminal receipts also cover a completion arriving before its
     /// Submit, including when no work block exists yet.
     pub recent_terminal_receipts: Vec<EventReceipt>,
@@ -263,6 +288,7 @@ impl Default for AppState {
             monitoring_provider: MonitoringProvider::Codex,
             claude_disconnected: false,
             codex_disconnected: false,
+            codex_recovery_required: false,
             recent_terminal_receipts: Vec::new(),
             monitoring_inactive_since: None,
             extra: serde_json::Map::new(),
@@ -306,7 +332,14 @@ pub struct StateManager {
     // if the user resumes before an already queued notification runs.
     monitoring_generation: AtomicU64,
     // Process-local connection evidence, never persisted or exported.
-    codex_signal_at: AtomicI64,
+    codex_connection: Mutex<CodexConnection>,
+}
+
+#[derive(Default)]
+struct CodexConnection {
+    last_signal_at: Option<i64>,
+    verified: bool,
+    pending: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +383,7 @@ struct LoadedState {
 struct SchemaVersionProbe {
     #[serde(default = "legacy_schema_version_u64")]
     schema_version: u64,
+    codex_disconnected: Option<serde::de::IgnoredAny>,
 }
 
 /// A syntax-only JSON walk that records duplicate keys without constructing a
@@ -498,7 +532,7 @@ impl StateManager {
             dirty: AtomicBool::new(false),
             save_failure_reported: AtomicBool::new(false),
             monitoring_generation: AtomicU64::new(0),
-            codex_signal_at: AtomicI64::new(0),
+            codex_connection: Mutex::default(),
         }
     }
 
@@ -515,6 +549,7 @@ impl StateManager {
             Ok(directory) => directory,
             Err(error) => {
                 log::warn!("state directory is unsafe or unavailable: {error}");
+                state.codex_recovery_required = true;
                 return false;
             }
         };
@@ -530,6 +565,10 @@ impl StateManager {
             self.persistence_enabled.store(true, Ordering::Release);
             true
         } else {
+            // A newer file may parse but its consent semantics are unknown.
+            state.codex_recovery_required = true;
+            state.monitoring_enabled = false;
+            state.monitoring_configured = false;
             false
         }
     }
@@ -563,12 +602,11 @@ impl StateManager {
                     };
                 }
 
-                let is_future_schema = serde_json::from_slice::<SchemaVersionProbe>(
-                    &state_file.content,
-                )
-                .is_ok_and(|probe| probe.schema_version > u64::from(CURRENT_SCHEMA_VERSION));
-
-                if is_future_schema {
+                let probe = serde_json::from_slice::<SchemaVersionProbe>(&state_file.content);
+                if probe
+                    .as_ref()
+                    .is_ok_and(|probe| probe.schema_version > u64::from(CURRENT_SCHEMA_VERSION))
+                {
                     // Probe the version independently of the current schema:
                     // a future file may intentionally change a known field's
                     // type and therefore be impossible for AppState to parse.
@@ -583,18 +621,26 @@ impl StateManager {
                 }
 
                 if let Ok(mut state) = serde_json::from_slice::<AppState>(&state_file.content) {
+                    // Every Codex build persisted this choice. Missing is not
+                    // the same as false, even in a syntactically valid file.
+                    let missing_intent = state.monitoring_provider == MonitoringProvider::Codex
+                        && !probe.is_ok_and(|probe| probe.codex_disconnected.is_some());
+                    state.codex_recovery_required |= missing_intent;
                     if let Ok(changed) = normalize_loaded_state(&mut state) {
                         return LoadedState {
                             state,
                             persistence_enabled: true,
-                            needs_write: changed,
+                            needs_write: changed || missing_intent,
                         };
                     }
                 }
 
                 let persistence_enabled = quarantine(directory, &state_file);
                 LoadedState {
-                    state: AppState::default(),
+                    state: AppState {
+                        codex_recovery_required: true,
+                        ..AppState::default()
+                    },
                     persistence_enabled,
                     needs_write: persistence_enabled,
                 }
@@ -710,18 +756,64 @@ impl StateManager {
     }
 
     /// Called only after the local server authenticates a valid Codex event.
-    /// A paused app can confirm its connection without recording work.
-    pub(crate) fn observe_codex_signal(&self) {
-        self.codex_signal_at.store(now_ms(), Ordering::Release);
+    /// Returns true only on the transition to a verified connection. While
+    /// paused, no pending IDs or terminal receipts enter the activity ledger.
+    pub(crate) fn observe_codex_signal(
+        &self,
+        kind: ActivityEventKind,
+        source_id: &str,
+        turn_id: Option<&str>,
+    ) -> bool {
+        let state = self.state.lock().unwrap();
+        if state.codex_disconnected || state.codex_recovery_required {
+            return false;
+        }
+        let mut connection = self.codex_connection.lock().unwrap();
+        connection.last_signal_at = Some(now_ms());
+        if connection.verified {
+            return false;
+        }
+        if kind == ActivityEventKind::SessionEnd {
+            connection.pending.retain(|(source, _)| source != source_id);
+            return false;
+        }
+        let Some(turn_id) = turn_id else { return false };
+        let index = connection
+            .pending
+            .iter()
+            .position(|(source, turn)| source == source_id && turn == turn_id);
+        match (kind, index) {
+            (ActivityEventKind::UserPromptSubmit, None) => {
+                if connection.pending.len() == MAX_IN_FLIGHT {
+                    connection.pending.remove(0);
+                }
+                connection
+                    .pending
+                    .push((source_id.to_owned(), turn_id.to_owned()));
+            }
+            (ActivityEventKind::Interrupt, Some(index)) => {
+                connection.pending.remove(index);
+            }
+            (ActivityEventKind::Stop, Some(_)) => {
+                connection.pending.clear();
+                connection.verified = true;
+                return true;
+            }
+            _ => {}
+        }
+        false
     }
 
     pub fn codex_signal_at(&self) -> Option<i64> {
-        let timestamp = self.codex_signal_at.load(Ordering::Acquire);
-        (timestamp > 0).then_some(timestamp)
+        self.codex_connection.lock().unwrap().last_signal_at
+    }
+
+    pub fn codex_connection_verified(&self) -> bool {
+        self.codex_connection.lock().unwrap().verified
     }
 
     pub fn reset_codex_signal(&self) {
-        self.codex_signal_at.store(0, Ordering::Release);
+        *self.codex_connection.lock().unwrap() = CodexConnection::default();
     }
 
     #[cfg(test)]
@@ -820,6 +912,7 @@ impl StateManager {
                 }
 
                 if let Some(session) = state.current_session.as_mut() {
+                    session.capped_turn = None;
                     if session.in_flight.is_empty() {
                         session.active_segment_started_at = Some(now);
                     }
@@ -881,14 +974,30 @@ impl StateManager {
                     }
                     let matched = !ended_turns.is_empty();
                     let became_idle = matched && session.in_flight.is_empty();
+                    let capped = session.capped_turn.as_ref().is_some_and(|turn| {
+                        turn.source_id.as_deref() == source_id
+                            && (kind == ActivityEventKind::SessionEnd
+                                || turn.turn_id.as_deref() == turn_id)
+                    });
+                    if capped {
+                        session.capped_turn = None;
+                    }
                     let segment_start = became_idle
                         .then(|| session.active_segment_started_at.take())
                         .flatten();
-                    let suppress = session.suppress_reminders_until_idle;
+                    // Expiry has cleared first-batch grace. Don't use a late
+                    // completion to bypass the usual check-in boundary.
+                    let suppress = session.suppress_reminders_until_idle || capped;
                     if kind == ActivityEventKind::Stop {
                         push_event_receipt(session, kind, source_id, turn_id, now);
                     }
-                    (matched, became_idle, segment_start, suppress, ended_turns)
+                    (
+                        matched || capped,
+                        became_idle,
+                        segment_start,
+                        suppress,
+                        ended_turns,
+                    )
                 };
 
                 if kind == ActivityEventKind::SessionEnd {
@@ -915,7 +1024,8 @@ impl StateManager {
 
                 let grace_has_reached_baseline =
                     state.current_session.as_ref().is_some_and(|session| {
-                        projected_continuous_active_ms(session, now) >= BASELINE_CHECKIN_MS
+                        projected_continuous_active_ms(session, now)
+                            >= session.check_in_boundary_ms(state.intensity)
                     });
 
                 self.dirty.store(true, Ordering::Release);
@@ -926,8 +1036,8 @@ impl StateManager {
                     // Only a Stop that matches an accepted Submit can earn a
                     // reminder check. Late, duplicate, or pre-restart Stops
                     // must not interrupt someone who is already resting.
-                    // One completed batch gets grace, but overlapping Claude
-                    // windows cannot stretch it beyond the original baseline.
+                    // Overlapping projects cannot extend first-batch grace
+                    // beyond the check-in boundary.
                     should_check_fatigue: kind == ActivityEventKind::Stop
                         && matched
                         && (!suppress || grace_has_reached_baseline),
@@ -1000,6 +1110,11 @@ impl StateManager {
             write_pending: self.dirty.load(Ordering::Acquire),
             recent_failure: self.save_failure_reported.load(Ordering::Acquire),
         }
+    }
+
+    pub fn codex_auto_setup_allowed(&self) -> bool {
+        self.persistence_enabled.load(Ordering::Acquire)
+            && !self.state.lock().unwrap().codex_recovery_required
     }
 
     /// Check if the current session has gone stale. If so, close it and return summary.
@@ -1180,10 +1295,14 @@ impl StateManager {
 
         match provider {
             MonitoringProvider::Claude => state.claude_disconnected = disconnected,
-            MonitoringProvider::Codex => state.codex_disconnected = disconnected,
+            MonitoringProvider::Codex => {
+                state.codex_disconnected = disconnected;
+                state.codex_recovery_required = false;
+            }
         }
         let mut changed = state.claude_disconnected != previous.claude_disconnected
-            || state.codex_disconnected != previous.codex_disconnected;
+            || state.codex_disconnected != previous.codex_disconnected
+            || state.codex_recovery_required != previous.codex_recovery_required;
         if disconnected {
             self.monitoring_generation.fetch_add(1, Ordering::AcqRel);
             state.monitoring_enabled = false;
@@ -1203,6 +1322,7 @@ impl StateManager {
                 // Disconnect that never happened.
                 state.claude_disconnected = previous.claude_disconnected;
                 state.codex_disconnected = previous.codex_disconnected;
+                state.codex_recovery_required = previous.codex_recovery_required;
             } else {
                 *state = previous;
             }
@@ -1383,31 +1503,46 @@ fn expire_stale_turns(state: &mut AppState, now: i64) -> bool {
         return false;
     };
     if session.in_flight.is_empty() {
+        if session
+            .last_all_idle_at
+            .is_none_or(|idle| !(0..RESTORATIVE_BREAK_MS).contains(&now.saturating_sub(idle)))
+        {
+            session.capped_turn = None;
+        }
         return false;
     }
 
-    let mut latest_expired_at = None;
+    let mut last_turn = None;
     session.in_flight.retain(|turn| {
         let deadline = turn.started_at.saturating_add(MAX_TURN_MS);
         if elapsed_at_least(now, deadline, 0) {
-            latest_expired_at =
-                Some(latest_expired_at.map_or(deadline, |end: i64| end.max(deadline)));
+            if last_turn
+                .as_ref()
+                .is_none_or(|prev: &InFlightTurn| prev.started_at <= turn.started_at)
+            {
+                last_turn = Some(turn.clone());
+            }
             false
         } else {
             true
         }
     });
-    let Some(expired_at) = latest_expired_at else {
+    let Some(last_turn) = last_turn else {
         return false;
     };
 
     if session.in_flight.is_empty() {
+        let expired_at = last_turn.started_at.saturating_add(MAX_TURN_MS);
         let segment_start = session.active_segment_started_at.take();
         if let Some(start) = segment_start {
             credit_active_interval(state, start, expired_at.min(now));
         }
         if let Some(session) = state.current_session.as_mut() {
             session.last_all_idle_at = Some(expired_at.min(now));
+            session.capped_turn = (last_turn.source_id.is_some()
+                && last_turn.turn_id.is_some()
+                && now.saturating_sub(expired_at) < RESTORATIVE_BREAK_MS)
+                .then_some(last_turn);
             session.suppress_reminders_until_idle = false;
         }
     }
@@ -1438,6 +1573,9 @@ fn finalize_active_segment(state: &mut AppState, now: i64) -> bool {
 /// Establish one explicit non-tracking boundary. Repeated Pause/Disconnect
 /// operations keep the earliest boundary until activity actually resumes.
 fn begin_monitoring_inactive_period(state: &mut AppState, now: i64) -> bool {
+    if let Some(session) = state.current_session.as_mut() {
+        session.capped_turn = None;
+    }
     let mut changed = finalize_active_segment(state, now);
     if state.current_session.is_some() && state.monitoring_inactive_since.is_none() {
         state.monitoring_inactive_since = Some(now);
@@ -1725,7 +1863,9 @@ fn normalize_loaded_state(state: &mut AppState) -> Result<bool, ()> {
     // Monitoring is opt-in. Contradictory or manually edited preferences are
     // normalized toward the safer non-recording state.
     if state.monitoring_enabled
-        && (!state.monitoring_configured || state.selected_provider_disconnected())
+        && (!state.monitoring_configured
+            || state.selected_provider_disconnected()
+            || state.codex_recovery_required)
     {
         state.monitoring_enabled = false;
         changed = true;
@@ -1924,7 +2064,7 @@ impl StateDirectory {
             }
             drop(backup);
 
-            // Do not unlink a state file that another local writer replaced
+            // Do not accept a state file that another local writer replaced
             // after our read. The directory handle prevents path redirection;
             // this identity check also narrows the file-name race itself.
             if !self
@@ -1935,9 +2075,8 @@ impl StateDirectory {
                 return false;
             }
 
-            if self.sync().is_err() || self.unlink_at(STATE_FILE_NAME).is_err() {
-                return false;
-            }
+            // Leave the original in place until the first atomic save replaces
+            // it with a recovery marker. A crash must not look like first run.
             return self.sync().is_ok();
         }
 
@@ -2109,7 +2248,6 @@ impl StateDirectory {
     }
 
     fn quarantine_corrupt_state(&self, state_file: &StateFile) -> bool {
-        let path = self.path.join(STATE_FILE_NAME);
         let timestamp = now_ms();
         for attempt in 0..1000 {
             let backup_path = self
@@ -2130,9 +2268,6 @@ impl StateDirectory {
                 return false;
             }
             drop(backup);
-            if sync_directory(&self.path).is_err() || fs::remove_file(&path).is_err() {
-                return false;
-            }
             return sync_directory(&self.path).is_ok();
         }
         false
@@ -2293,6 +2428,7 @@ mod tests {
 
         let mgr = StateManager::with_data_dir(dir.clone());
         assert!(!mgr.activate_persistence());
+        assert!(!mgr.codex_auto_setup_allowed());
         assert!(!mgr.dirty.load(Ordering::Acquire));
         mgr.record_interaction();
         assert_eq!(mgr.save().unwrap(), SaveStatus::Disabled);
@@ -2452,7 +2588,7 @@ mod tests {
     fn codex_disconnect_without_storage_only_claims_pause_and_signal_is_not_persisted() {
         let mgr = StateManager::with_data_dir(temp_dir());
         mgr.state.lock().unwrap().monitoring_enabled = true;
-        mgr.observe_codex_signal();
+        mgr.observe_codex_signal(ActivityEventKind::UserPromptSubmit, "source", Some("turn"));
         assert!(mgr.codex_signal_at().is_some());
         assert_eq!(
             mgr.set_codex_disconnected_and_save(true).unwrap(),
@@ -2464,6 +2600,64 @@ mod tests {
         assert!(!encoded.contains("codex_signal_at"));
         mgr.reset_codex_signal();
         assert_eq!(mgr.codex_signal_at(), None);
+    }
+
+    #[test]
+    fn verification_requires_the_same_live_turn_and_is_reset_on_reconnect() {
+        use ActivityEventKind::*;
+        let mgr = StateManager::with_data_dir(temp_dir());
+        let observe = |kind, source, turn| mgr.observe_codex_signal(kind, source, turn);
+        assert!(!observe(Stop, "a", Some("1")));
+        assert!(!observe(UserPromptSubmit, "a", Some("1")));
+        assert!(!observe(Stop, "b", Some("1")));
+        assert!(!observe(Stop, "a", Some("2")));
+        assert!(!observe(Interrupt, "a", Some("1")));
+        assert!(!observe(Stop, "a", Some("1")));
+        assert!(!observe(UserPromptSubmit, "a", Some("2")));
+        assert!(!observe(UserPromptSubmit, "b", Some("2")));
+        assert!(!observe(SessionEnd, "a", None));
+        assert!(!observe(Stop, "a", Some("2")));
+        assert!(!mgr.codex_connection_verified());
+        assert!(observe(Stop, "b", Some("2")));
+        assert!(!observe(Stop, "b", Some("2")));
+        assert!(mgr.codex_connection_verified());
+        mgr.reset_codex_signal();
+        assert!(!mgr.codex_connection_verified());
+        assert!(!observe(UserPromptSubmit, "a", Some("3")));
+        mgr.reset_codex_signal();
+        assert!(!observe(Stop, "a", Some("3")));
+        assert!(!mgr.codex_connection_verified());
+    }
+
+    #[test]
+    fn verification_bounds_unmatched_turns_without_persisting_them() {
+        use ActivityEventKind::*;
+        let mgr = StateManager::with_data_dir(temp_dir());
+        assert!(mgr.activate_persistence());
+        mgr.save().unwrap();
+        for i in 0..=MAX_IN_FLIGHT {
+            mgr.observe_codex_signal(UserPromptSubmit, "source", Some(&i.to_string()));
+        }
+        assert_eq!(
+            mgr.codex_connection.lock().unwrap().pending.len(),
+            MAX_IN_FLIGHT
+        );
+        assert!(!mgr.observe_codex_signal(Stop, "source", Some("0")));
+        assert!(mgr.observe_codex_signal(Stop, "source", Some("1")));
+        assert!(mgr.codex_connection.lock().unwrap().pending.is_empty());
+        assert_eq!(mgr.save().unwrap(), SaveStatus::Unchanged);
+    }
+
+    #[test]
+    fn remaining_hooks_cannot_signal_a_connection_while_disconnected() {
+        let mgr = StateManager::with_data_dir(temp_dir());
+        assert!(mgr.activate_persistence());
+        mgr.set_codex_disconnected_and_save(true).unwrap();
+        for event in [ActivityEventKind::UserPromptSubmit, ActivityEventKind::Stop] {
+            assert!(!mgr.observe_codex_signal(event, "source", Some("turn")));
+        }
+        assert_eq!(mgr.codex_signal_at(), None);
+        assert!(!mgr.codex_connection_verified());
     }
 
     #[test]
@@ -3155,6 +3349,75 @@ mod tests {
         assert_eq!(session.interaction_count, SOURCE_COUNT as u32);
         assert_eq!(session.active_ms, 10 * 60_000);
         assert!(session.in_flight.is_empty());
+    }
+
+    #[test]
+    fn a_recently_capped_reply_can_check_once_without_extending_activity() {
+        let start = 1_750_000_000_000;
+        let deadline = start + MAX_TURN_MS;
+        for (late, ran_timer, expected) in [
+            (-1, false, true),
+            (0, false, true),
+            (120_000, true, true),
+            (RESTORATIVE_BREAK_MS - 1, false, true),
+            (RESTORATIVE_BREAK_MS, true, false),
+            (RESTORATIVE_BREAK_MS + 1, false, false),
+        ] {
+            let mgr = StateManager::with_data_dir(temp_dir());
+            mgr.set_intensity(100);
+            mgr.record_event_at(
+                ActivityEventKind::UserPromptSubmit,
+                Some("a"),
+                Some("t"),
+                start,
+            );
+            if ran_timer {
+                assert!(expire_stale_turns(&mut mgr.state.lock().unwrap(), deadline));
+            }
+            let now = deadline + late;
+            let stop = mgr.record_event_at(ActivityEventKind::Stop, Some("a"), Some("t"), now);
+            assert_eq!(stop.should_check_fatigue, expected, "late by {late} ms");
+            assert!(
+                !mgr.record_event_at(ActivityEventKind::Stop, Some("a"), Some("t"), now + 1)
+                    .should_check_fatigue
+            );
+            let state = mgr.state.lock().unwrap();
+            let session = state.current_session.as_ref().unwrap();
+            assert_eq!(session.last_all_idle_at, Some(deadline.min(now)));
+            assert_eq!(session.active_ms, (deadline.min(now) - start) as u64);
+            assert!(session.in_flight.is_empty());
+        }
+    }
+
+    #[test]
+    fn pause_or_terminal_event_invalidates_a_capped_reply() {
+        let start = 1_750_000_000_000;
+        let deadline = start + MAX_TURN_MS;
+        for terminal in [
+            None,
+            Some(ActivityEventKind::SessionEnd),
+            Some(ActivityEventKind::Interrupt),
+        ] {
+            let mgr = StateManager::with_data_dir(temp_dir());
+            mgr.set_intensity(100);
+            mgr.record_event_at(
+                ActivityEventKind::UserPromptSubmit,
+                Some("a"),
+                Some("t"),
+                start,
+            );
+            assert!(expire_stale_turns(&mut mgr.state.lock().unwrap(), deadline));
+            if let Some(kind) = terminal {
+                let id = (kind == ActivityEventKind::Interrupt).then_some("t");
+                mgr.record_event_at(kind, Some("a"), id, deadline + 1);
+            } else {
+                begin_monitoring_inactive_period(&mut mgr.state.lock().unwrap(), deadline + 1);
+            }
+            assert!(
+                !mgr.record_event_at(ActivityEventKind::Stop, Some("a"), Some("t"), deadline + 2)
+                    .should_check_fatigue
+            );
+        }
     }
 
     #[test]
@@ -4288,6 +4551,67 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_connection_intent_requires_explicit_recovery_across_restarts() {
+        for disconnect in [true, false] {
+            let dir = temp_dir();
+            let path = dir.join(STATE_FILE_NAME);
+            let original = br#"{"codex_disconnected":true,"monitoring_enabled":"#;
+            fs::write(&path, original).unwrap();
+            {
+                let first = StateManager::with_data_dir(dir.clone());
+                assert!(first.activate_persistence());
+                assert!(!first.codex_auto_setup_allowed());
+                // Even a crash before the recovery marker is saved must not
+                // cause a subsequent launch to look like a clean install.
+                assert_eq!(fs::read(&path).unwrap(), original);
+            }
+            for _ in 0..2 {
+                let next = StateManager::with_data_dir(dir.clone());
+                assert!(next.activate_persistence());
+                next.activate_codex_and_save().unwrap();
+                assert!(!next.codex_auto_setup_allowed());
+                assert!(!next.monitoring_preference().enabled);
+            }
+            let repair = StateManager::with_data_dir(dir.clone());
+            assert!(repair.activate_persistence());
+            assert_eq!(
+                repair.set_codex_disconnected_and_save(disconnect).unwrap(),
+                SaveStatus::Saved
+            );
+            let restored = StateManager::with_data_dir(dir);
+            assert!(restored.activate_persistence());
+            assert!(restored.codex_auto_setup_allowed());
+            assert_eq!(restored.monitoring_preference().disconnected, disconnect);
+            assert!(!restored.monitoring_preference().enabled);
+        }
+    }
+
+    #[test]
+    fn missing_codex_intent_is_not_consent_to_reinstall_or_monitor() {
+        let dir = temp_dir();
+        let value = serde_json::json!({
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "monitoring_provider": "codex",
+            "monitoring_configured": true,
+            "monitoring_enabled": true,
+            "intensity": 73
+        });
+        fs::write(
+            dir.join(STATE_FILE_NAME),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let mgr = StateManager::with_data_dir(dir.clone());
+            assert!(mgr.activate_persistence());
+            mgr.activate_codex_and_save().unwrap();
+            assert!(!mgr.codex_auto_setup_allowed());
+            assert!(!mgr.monitoring_preference().enabled);
+            assert_eq!(mgr.state.lock().unwrap().intensity, 73);
+        }
+    }
+
+    #[test]
     fn quarantine_failure_disables_save_and_keeps_original_bytes() {
         let dir = temp_dir();
         let state_file = dir.join("state.json");
@@ -4308,7 +4632,7 @@ mod tests {
             dirty: AtomicBool::new(false),
             save_failure_reported: AtomicBool::new(false),
             monitoring_generation: AtomicU64::new(0),
-            codex_signal_at: AtomicI64::new(0),
+            codex_connection: Mutex::default(),
         };
 
         mgr.record_interaction();
@@ -4396,7 +4720,10 @@ mod tests {
         assert!(loaded.persistence_enabled);
         assert_eq!(loaded.state.intensity, 50);
         assert_eq!(fs::read(&external_state).unwrap(), external_bytes);
-        assert!(!original_dir.join(STATE_FILE_NAME).exists());
+        assert_eq!(
+            fs::read(original_dir.join(STATE_FILE_NAME)).unwrap(),
+            malformed
+        );
         let backups = corrupt_backups(&original_dir);
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read(&backups[0]).unwrap(), malformed);
@@ -4472,6 +4799,7 @@ mod tests {
 
         let mgr = StateManager::with_data_dir(dir.clone());
         assert!(!mgr.activate_persistence());
+        assert!(!mgr.codex_auto_setup_allowed());
         mgr.record_interaction();
         assert_eq!(mgr.save().unwrap(), SaveStatus::Disabled);
 
@@ -4594,6 +4922,9 @@ mod tests {
         let future_version = CURRENT_SCHEMA_VERSION.saturating_add(1);
         let value = serde_json::json!({
             "schema_version": future_version,
+            "monitoring_provider": "codex",
+            "monitoring_configured": true,
+            "monitoring_enabled": true,
             "current_session": null,
             "today": { "date": today_str(), "total_minutes": 23, "sessions": 3 },
             "last_session_summary": null,
@@ -4606,6 +4937,8 @@ mod tests {
 
         let mgr = StateManager::with_data_dir(dir);
         assert!(!mgr.activate_persistence());
+        assert!(!mgr.codex_auto_setup_allowed());
+        assert!(!mgr.monitoring_preference().enabled);
         assert_eq!(mgr.get_today_total(), 23);
         mgr.record_interaction();
         assert_eq!(mgr.save().unwrap(), SaveStatus::Disabled);
@@ -4629,6 +4962,7 @@ mod tests {
 
         let mgr = StateManager::with_data_dir(dir.clone());
         assert!(!mgr.activate_persistence());
+        assert!(!mgr.codex_auto_setup_allowed());
         mgr.record_interaction();
         assert_eq!(mgr.save().unwrap(), SaveStatus::Disabled);
         assert_eq!(fs::read(state_path).unwrap(), original);

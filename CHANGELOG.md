@@ -10,18 +10,24 @@ not development snapshots.
 - A conditional empty-Hooks recovery action opens a user-selected local project
   in the installed Codex app, without sending a prompt or granting hook trust.
 - Codex-first desktop connection, with an explicit hook-review gate and a
-  fresh verified local signal before setup is shown as ready.
+  matching local submission and completed reply before setup is shown as ready.
 - Codex Submit/Stop, Interrupt, and SessionEnd handling with provider-separated
   identifiers, strict turn matching, and bounded out-of-order deduplication.
 - Codex-only setup/repair/disconnect; the desktop entrypoints do not invoke
   Claude, inspect its settings, or install its hooks. Legacy code is retained.
 - Explicit first-use Start and automatic resume on later launches.
-- Visible monitoring and Claude Hook setup status with safe retry.
+- Visible monitoring and Codex setup status with safe retry.
+- A copyable feedback link and build number in Help, plus local diagnostics
+  for connection confirmation and failed notification submissions.
+- Recovery safeguards against automatically changing Codex hooks when the
+  saved connection choice cannot be trusted.
+- Free individual use, including personal professional work, under the
+  [additional permission](INDIVIDUAL-USE.md).
 - A matching soft paper-textured illustration for connection/storage issues.
 - A compact Help panel for durable Pause/Resume, launch-at-login, notification
-  testing, Claude repair/disconnect, private diagnostics export, and separate
+  testing, Codex repair/disconnect, private diagnostics export, and separate
   local-history deletion.
-- Global active-time accounting across concurrent Claude projects.
+- Global active-time accounting across concurrent Codex projects.
 - Submit-based interaction density and atomic duplicate-reminder prevention.
 - Versioned, crash-resistant state and settings persistence.
 - Seven-day, size-bounded local technical diagnostics with explicit preview
@@ -32,6 +38,16 @@ not development snapshots.
 
 ### Changed
 
+- The first gentle check-in tracks the **Remind me** slider, from 60 minutes
+  at **Less often** through the usual 45 to 25 at **More often**. It waits
+  for a reply to finish, even with multiple projects running.
+- Ongoing interactions can earn a gentle follow-up without waiting for high
+  fatigue. Rest reminders within a block stay at least 30 minutes apart.
+- A reply just past the activity cap can still prompt a check. Truncated
+  submission history no longer looks like acceleration, and long stretches
+  without a break now contribute to the fatigue score as intended.
+- Failed or cancelled notification submissions no longer consume the first
+  check-in. An ended session clears its dashboard readings and illustration.
 - **Connect Codex** opens setup instructions. After a verified signal, Breather
   shows **Ready to start**. Activity recording begins only when you click
   **Start monitoring**. You can keep the default reminder strength. Returning

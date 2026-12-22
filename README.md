@@ -6,7 +6,7 @@ Coding with AI is fast. Maybe too fast.
 
 The old breaks are gone. The compile waits, the pauses between
 typing, the moments you'd get up to grab water while the tests ran.
-When Claude Code finishes in ninety seconds, you don't step away.
+When Codex finishes a reply, you don't step away.
 You just prompt again. And again. And again.
 
 **Breather** sits quietly in your menubar. It watches your local AI
@@ -47,14 +47,15 @@ Cloud-orchestrated tasks are not covered by this local integration.
    Claude settings.
 4. Click **Connect Codex** for instructions. In Codex, open **Settings → Hooks**
    (CLI: `/hooks`), review the four entries pointing to `.breather/codex.sh`,
-   then send a message in a local task to confirm the connection.
+   trust **only** those four, then send a message in a local task. Wait for
+   the reply to finish so Breather can confirm both ends of the same turn.
 5. When Breather says **Ready to start**, keep the default or adjust the
    reminder slider. Click **Start monitoring** to begin. The message used for
    setup does not count as activity. If you already see **Ready to start**,
    you can skip the connection guide.
 
-Do not bypass Gatekeeper with `xattr -cr`. Unsigned workflow artifacts are
-for internal testing, not public installation. The public v0.1.0 download is
+Do not bypass Gatekeeper with `xattr -cr`. Unsigned CI builds stay on
+the build runner. The public v0.1.0 download is
 an older implementation; 0.2.0 remains unreleased until its signed candidate
 passes the [release checklist](RELEASE.md).
 
@@ -63,19 +64,20 @@ launches unless you explicitly paused or disconnected it. The header says
 **Monitoring** while connected and enabled, whether Codex is working or between turns,
 and **Paused** after you pause. **Help** contains Pause/Resume, notification testing, Codex
 repair/disconnect, launch-at-login, private diagnostics export, and separate
-history deletion controls. A fresh app launch waits for a new local signal to
+history deletion controls. A fresh app launch waits for one complete local turn to
 confirm the connection. Hook installation alone never bypasses Codex's trust
 review. See the [official hook guide](https://learn.chatgpt.com/docs/hooks).
 
-### If you don't see the confirmation notification
+### If you don't see a reminder
 
-macOS sometimes skips the initial permission prompt for unsigned
-apps. Open **System Settings → Notifications**, scroll to
-**Breather**, and switch "Allow notifications" on.
+Use **Help → Test notification**. Successful submission does not guarantee
+a visible banner. Check **System Settings → Notifications → Breather** and
+Focus settings. Reminders depend on activity, not just time since launch.
 
 ## Uninstall
 
-Use **Help → Disconnect Codex** before dragging the app to the Trash. It
+Turn off login launch if enabled. Use **Help → Disconnect Codex**, wait
+for confirmation, then quit Breather before moving it to the Trash. Disconnect
 removes only Breather's Codex hooks and keeps unrelated settings and local
 history. The disconnected state survives restart; only an explicit reconnect
 installs the Hooks again. History deletion is a separate action. If the app was
@@ -91,8 +93,14 @@ legacy developer CLI manages Claude only, not this Codex connection. See
 |:---:|:---:|:---:|
 | Not working | Focused | Time to rest |
 
-The **Remind me** slider tunes how sensitive Breather is. **Less often**
-means it stays quiet longer; **More often** means it'll notice fatigue sooner.
+The **Remind me** slider sets a target for the first gentle check-in:
+60 minutes of continuous activity at **Less often**, 45 by default, or
+25 at **More often**. Breather waits for a Codex reply to finish.
+If you're still interacting steadily, the next gentle check-in targets
+another 70, 55, or 35 minutes respectively. Signs of fatigue can bring
+a reminder forward. Rest reminders are spaced at least 30 minutes apart
+within a work block.
+
 Changes save automatically, with a brief **Updated** confirmation. A failed
 adjustment returns to the previous setting. Adjusting the slider while paused
 does not restart monitoring; the new level applies when you resume.
@@ -109,8 +117,9 @@ interrupt you.
 If you use several Codex tasks or projects, Breather still sees one
 person doing one body of work. Overlapping work time is counted once,
 while accepted submission events count as interactions.
-A pause of five minutes gives your continuous-fatigue score a reset;
-thirty minutes closes the work block in history.
+Five minutes with all tasks idle resets continuous work for reminders,
+but **This session** still shows the whole block. Thirty idle minutes
+closes the block in history.
 
 These are estimates of observed tool activity, not measurements of human
 attention or medical fatigue. Automatic continuations can also emit submission
@@ -120,8 +129,9 @@ unbounded timer. Long autonomous runs and work while away still need live
 acceptance testing. Claude-only history is preserved, but moving to this
 Codex-first build requires a new explicit Start.
 
-Breather does not read your prompts, replies, project paths, or transcripts.
-The hooks send only the event type and short one-way identifiers used locally
+Breather does not save your prompts, replies, project paths, or transcripts.
+Its local hook discards content and forwards only the provider, event type
+and short one-way identifiers used locally
 to pair a submitted prompt with its completion. Each local request is signed
 with a short-lived proof; the private installation secret is never sent to the
 HTTP listener.
@@ -149,6 +159,9 @@ question? [Open an issue](https://github.com/zly1203/Breather/issues).
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](./LICENSE). Free for personal,
-educational, and research use. For commercial use, open an issue
-on GitHub to get in touch.
+Breather 0.2.x is **free for individuals**, including personal use at work
+and on paid client projects. See the [individual permission](INDIVIDUAL-USE.md).
+The [PolyForm Noncommercial 1.0.0 license](LICENSE) remains available.
+For team deployment or redistribution beyond these terms, contact
+[zly1203](https://github.com/zly1203/Breather/issues).
+Outfit is distributed under its [own font license](ui/fonts/OFL.txt).

@@ -38,6 +38,13 @@ to the loopback interface on the same Mac. Each request carries a short-lived
 HMAC proof with a timestamp and one-time nonce; the long-lived secret stays in
 its private file and is never sent to the local HTTP service.
 
+When an existing hooks file changes, a recovery copy such as
+`hooks.json.bak.*` can remain beside it. This is a copy of the **whole**
+previous hooks configuration, including any unrelated entries. Keep it
+private. Recovery copies of replaced scripts or damaged Breather state
+may remain under `~/.breather`. Neither disconnecting nor deleting the
+active history removes these backups or a report you previously exported.
+
 Breather makes no remote telemetry requests. Following a documentation,
 support, or update link opens that page in your browser; the destination then
 receives the information browsers normally send to websites.
@@ -45,9 +52,11 @@ receives the information browsers normally send to websites.
 ## Diagnostics and support
 
 Diagnostic export is user-initiated. The report is rebuilt from an allowlist of
-technical fields: Breather version and build channel, operating-system family,
+technical fields: Breather version, build number and channel, operating-system family,
 CPU architecture, minute-level timestamps, typed component/outcome events, and
-stable error codes. Local diagnostics are retained for at most seven days and
+stable error codes. Examples are a verified connection and a failed attempt
+to submit a notification. A build number identifies a build, not a person.
+Local diagnostics are retained for at most seven days and
 bounded to 5 MiB.
 
 The export excludes prompts, responses, transcripts, project paths, raw
@@ -61,8 +70,10 @@ Review attachments before sharing them.
 
 ## Your controls
 
-On first use, a verified signal confirms the connection. Breather keeps the
-last signal time in memory. It waits for you to click **Start monitoring**
+On first use, a matching submission and completion confirm the connection.
+Pending setup identifiers and last signal time are held in memory. A
+successful connection may be logged locally without those identifiers.
+Breather waits for you to click **Start monitoring**
 before recording activity. Later launches retain your monitoring preference.
 
 You can pause monitoring without removing the app. Removing Breather's hooks

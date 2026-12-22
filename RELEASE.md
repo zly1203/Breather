@@ -11,8 +11,10 @@ GitHub Release, or modifies an Apple account.
 2. Export the certificate and private key as a password-protected `.p12`, then
    base64-encode it for GitHub Actions.
 3. Create an app-specific Apple ID password for notarization.
-4. Create a protected GitHub Environment named `macos-release`, require a
-   maintainer approval, and add these environment secrets:
+4. Create a protected GitHub Environment named `macos-release`. Allow only
+   the `main` branch (no tags), require manual approval and verify those rules
+   before adding secrets. Store these as **environment secrets only**, never
+   repository-wide secrets. The `macos-internal` environment needs none:
 
    - `APPLE_CERTIFICATE`
    - `APPLE_CERTIFICATE_PASSWORD`
@@ -26,12 +28,13 @@ GitHub Release, or modifies an Apple account.
    Enable the repository Dependency graph so the dependency-review job can run.
    Keep recovery copies of signing material in a secure credential vault, not
    in the repository, issue tracker, or ordinary cloud drive.
-6. Enable GitHub private vulnerability reporting, confirm the public publisher
-   name, and replace the placeholder Cargo author before signing the first
-   public candidate.
-7. Confirm that PolyForm Noncommercial matches the intended audience and
-   commercial-use plan. Do not invite workplace use under terms that prohibit
-   it without a separate license path and a clear support contact.
+6. Enable and test GitHub private vulnerability reporting. Check that the
+   public bug form works. The maintainer is `zly1203`; verify the legal name
+   shown by the signing certificate before sending anyone a build.
+7. Preserve [LICENSE](LICENSE). [INDIVIDUAL-USE.md](INDIVIDUAL-USE.md) grants
+   additional free individual use of 0.2.x, including while doing paid work.
+   It is not a team deployment grant. Revisit its version scope for 0.3.
+   Ship both notices and the [Outfit license](ui/fonts/OFL.txt) in the app.
 
 The selected certificate must be a Developer ID Application identity. The
 workflow verifies the certificate authority in the finished app, so the secret
@@ -46,13 +49,12 @@ testing are deferred; do not launch Claude as part of this acceptance run.
 Do not present this build as mixed-provider support. A passing local unit suite
 alone is not evidence of real Codex compatibility or hook trust.
 
-1. Choose a semantic version. Update all four version declarations together:
+1. Choose a numeric `X.Y.Z` version. Update all four version declarations together:
    `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, and
    `src-tauri/tauri.conf.json`. Refresh the root package entry in Cargo.lock.
 2. Update `CHANGELOG.md`, `STATUS.md`, user-facing screenshots when needed, and
    the privacy notice if data handling changed.
-   Confirm the production bundle identifier and public publisher metadata;
-   changing either after distribution complicates upgrades and trust prompts.
+   Keep the bundle identifier `com.breather.dev` stable for upgrades.
 3. Run:
 
    ```sh
@@ -77,23 +79,33 @@ alone is not evidence of real Codex compatibility or hook trust.
 
 ## Build a candidate
 
-Manually run **Build macOS release candidate** from the intended commit.
+After merging the workflow, run **Build macOS release candidate** manually.
+For signing, select protected `main`, check the commit SHA before approving
+the environment, and enter the declared version. There are two checkboxes:
 
-- `sign_and_notarize: false` checks the pipeline and creates an unsigned test
-  artifact. Never give that build to ordinary users.
-- `sign_and_notarize: true` fails unless every Apple secret is present. Tauri
-  builds a universal Intel + Apple silicon DMG, signs and notarizes it, and the
-  workflow verifies both architectures, the code signature, Gatekeeper
-  acceptance, and stapled notarization tickets.
+| Sign and notarize | Upload signed candidate | Result |
+| --- | --- | --- |
+| Off | Off | Internal unsigned packaging check. No download. |
+| Off | On | Rejected before building. |
+| On | Off | Signed rehearsal with Apple. No download. |
+| On | On | Verified signed DMG and SHA-256 checksum available to repository readers for 14 days. |
 
-For a signed build, the workflow imports the `.p12` into a dedicated temporary
-Keychain and removes both the Keychain and certificate file even when the build
-fails. It then verifies the Developer ID authority, hardened-runtime flag,
-secure timestamp, Gatekeeper acceptance, and stapled notarization tickets.
+**A public repository artifact is not a private beta.** Leave upload off until
+public access to that exact candidate is acceptable. Upload also creates a
+build-provenance attestation. Neither checkbox creates a release or tag.
 
-The workflow copies the DMG into a short-lived artifact, generates
-`SHA256SUMS.txt`, and creates a GitHub build-provenance attestation. It does not
-publish anything.
+The workflow removes the temporary certificate after import and runs cleanup
+even on a failed signing step. It checks the final DMG, mounts it read-only,
+and checks the installed notices, version, bundle ID and both CPU architectures.
+Signed builds additionally require Developer ID and team, secure timestamps,
+hardened app runtime, Gatekeeper acceptance and stapled tickets for app and DMG.
+Failed checks prevent upload. Use disposable hosted runners only.
+
+Help and diagnostics show `0.2.0+gh12900500123.1` (run ID and attempt) or
+`0.2.0+local<timestamp>`. This identifies a build, not a user. The app version
+and tag remain `0.2.0` and `v0.2.0`. Match the suffix to a filename such as
+`Breather_0.2.0_universal_signed_gh12900500123.1.dmg`; never distribute an
+`internal-unsigned` build. Record the commit SHA, build ID and checksum together.
 
 ## Human release gates
 
@@ -101,9 +113,10 @@ Record an owner, date, and evidence link for every item.
 
 ### Product and privacy
 
-- [ ] The public license and commercial-use path match the intended beta users.
-- [ ] On first install, click **Connect Codex**, review hooks and send a local
-      message. Confirm **Ready to start**, no recorded activity and no automatic
+- [ ] The notices match the version and intended beta users.
+- [ ] On first install, click **Connect Codex**. Review only Breather's four
+      hooks, send a local message and wait for its matching reply. Confirm
+      **Ready to start**, no recorded activity and no automatic
       start after another message or reopening. Click **Start monitoring**
       and confirm the next submission is counted once.
 - [ ] Pause, resume, repair, Hook removal, history deletion, and notification
@@ -123,7 +136,11 @@ Record an owner, date, and evidence link for every item.
       API failure, interruption, automatic turns, long background work, and
       parallel local tasks behave as documented. Cloud or mixed-provider coverage is not implied.
       Claude is not launched and its configuration is not accessed or modified.
-- [ ] Five-, fifteen-, thirty-, and ninety-minute boundaries pass.
+- [ ] Test interrupted and incomplete setup, partial hook trust, disabled
+      hooks and restart. A submission alone must not count as a working round-trip.
+- [ ] Test time boundaries, including first/second checkpoints for More often
+      (25/60 min), default (45/100) and Less often (60/130). Check reminders
+      only at a completed reply, no duplicate on simultaneous completions.
 - [ ] Sleep/wake, midnight, daylight-saving change, and wall-clock rollback pass.
 - [ ] Disk full, permissions failure, malformed JSON, unsafe link/file type,
       crash during persistence, and port collision recover without data loss or
@@ -139,31 +156,41 @@ Record an owner, date, and evidence link for every item.
 - [ ] `codesign`, `spctl`, and `stapler` verification outputs are attached.
 - [ ] The downloaded DMG is tested under quarantine on a clean Intel Mac and a
       clean Apple silicon Mac across the supported OS boundary.
-- [ ] App version, About version, filenames, changelog, and proposed tag match.
+- [ ] App version, Help build ID, filenames, changelog, and proposed tag match.
 - [ ] No unexpected outbound request occurs during install, normal use, pause,
       diagnostics export, or uninstall.
-- [ ] Previous signed DMG and its checksum remain available for rollback.
+- [ ] Previous compatible signed DMG and checksum are retained where available;
+      the first Codex release has a withdrawal plan.
 
 ## Beta and publication
 
-Give the signed candidate to 5-10 consenting testers for at least three days,
+For a closed beta, use a signed and notarized build from a trusted Mac or
+restricted private build system, verify the same gates, and share it only via
+access-controlled downloads. Do not use this public workflow's upload option.
+Give the signed candidate to 5–10 consenting testers for at least three days,
 preferably a full work week. Stop the rollout for data loss, provider settings
 damage, reminder storms, inability to pause, forged local events, private data
 in diagnostics, or a reproducible crash in normal use.
 
-After sign-off:
+After sign-off, approve the public candidate upload. A new run creates a new
+binary: repeat the distribution checks for the exact DMG being released.
 
 1. Create an annotated `vX.Y.Z` tag on the reviewed commit.
 2. Create a draft GitHub Release and upload only the signed DMG and checksum.
 3. Download the draft asset and repeat checksum and Gatekeeper verification.
 4. Add concise release notes, known limitations, privacy changes, and upgrade
    notes, then publish manually.
-5. Update the README and `STATUS.md` only after the public asset is reachable.
+5. Verify the published asset from a signed-out browser before enabling the
+   website download link or updating the README and `STATUS.md`.
+
+Review reports by build, macOS, CPU and Codex version. Collect only voluntary,
+reviewed diagnostics. Keep sensitive reports out of the public issue tracker.
 
 ## Rollback
 
-Keep the prior signed DMG available. If a release must be withdrawn, mark it as
-affected, point users to the last safe version, and publish a fixed higher
-version. Do not overwrite an existing tag or asset and do not ask users to
-downgrade state files blindly. Preserve a copy of the affected artifact and
-checksums privately for investigation.
+If a release is unsafe, disable the website download, warn users on the release
+page, and withdraw the affected asset. Keep a private copy and checksum for
+investigation. Recommend Pause or Disconnect where appropriate. The old
+0.1.0 build is not a Codex fallback. If there is no compatible safe signed
+version, publish a fixed higher version. Never overwrite a tag or asset and
+never ask users to downgrade state files blindly.

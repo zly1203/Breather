@@ -130,7 +130,10 @@ Breather menubar app (Tauri, localhost:17422)
 Hook setup runs automatically, but lifecycle events are acknowledged
 without being recorded until the user explicitly clicks **Start monitoring**.
 Setup remains pending until Codex hooks have been reviewed by the user and a
-verified local signal is observed. Breather never grants hook trust itself.
+verified local submission and matching Stop are observed. An interrupted
+turn, an isolated event or another task's reply cannot complete setup.
+Breather never grants hook trust itself. Unreadable settings must not
+silently re-enable a previously disconnected integration.
 The UI exposes checking, ready, Monitoring, Paused, not-found, and error states,
 with a safe retry path. Working and between-turn states share the Monitoring
 label; the illustrations and statistics communicate activity without a second
@@ -182,9 +185,20 @@ reminder. Reminders have a jittered cooldown to avoid habituation.
 
 A single slider (1 to 100) controls sensitivity:
 
-- **Less often (1)**: threshold ~80. Infrequent reminders.
-- **Balanced (50)**: threshold ~58.
-- **More often (100)**: threshold ~35. More attentive.
+- **Less often (1)**: threshold ~80, first check-in target 60 minutes.
+- **Balanced (50)**: threshold ~58, first check-in target 45 minutes.
+- **More often (100)**: threshold ~35, first check-in target 25 minutes.
+
+If fatigue has not already triggered a reminder in this work block,
+the first check-in waits for the next matched Stop at or after the target
+in continuous active time. Overlapping projects share this boundary.
+Changing the slider or taking a short break does not rearm a delivered
+check-in. For continued work, a gentle follow-up targets the slider time
+plus 10 minutes since the later of the last reminder and last real break.
+It needs a new submission within the last 10 minutes. Fatigue can trigger
+earlier. The cooldown varies around 30–45 minutes by intensity, with a
+30-minute minimum within a block. A clear OS submission error releases
+the reservation and defers evaluation for one minute; dismissal does not.
 
 Intermediate values interpolate smoothly. The slider also governs
 when the character changes to "tired." Adjustments save automatically with a
@@ -211,6 +225,9 @@ the level while paused does not resume monitoring.
   they never inject context, block a task, or start model work.
 - Interrupt and SessionEnd settle only matched activity and never remind.
   Missing ending events are bounded by the existing 30-minute safety cap.
+  For the final capped turn, an exact Stop before five idle minutes can
+  still prompt a check without crediting extra time. New work, Pause,
+  disconnect or cancellation invalidates that opportunity.
 - The app installs only Codex hooks (idempotent; preserves unrelated hooks).
   Connection and persistence issues are explained in Breather's Help panel.
 
@@ -262,12 +279,13 @@ Drop `Breather.app` into `/Applications`. On first launch the app:
 2. Registers UserPromptSubmit, Stop, Interrupt, and SessionEnd in
    `$CODEX_HOME/hooks.json` (normally `~/.codex/hooks.json`), preserving other hooks.
 3. Offers **Connect Codex** to show the review instructions. Only a verified
-   signal makes setup ready. No pending Start is stored or queued.
+   submission and corresponding completed reply make setup ready. No pending
+   Start is stored or queued.
 4. Shows **Ready to start** and restores the dashboard with the current
    sensitivity. Only a separate click on **Start monitoring** starts recording.
 
 Returning Codex users retain their Start/Pause choice, but a new Breather
-process waits for a fresh connection signal. Switching from old Claude-only
+process waits for a fresh complete turn to verify the connection. Switching from old Claude-only
 history preserves statistics and requires a new explicit Start. No Claude
 configuration is inspected or modified.
 

@@ -1,8 +1,29 @@
 # Development status
 
-- Snapshot: 2026-12-19
+- Snapshot: 2026-12-22
 - Release state: 0.2.0 development candidate; public-release acceptance incomplete
 - Declared package, Cargo, lockfile, and Tauri versions: 0.2.0
+
+## Current checkpoint · 2026-12-22
+
+- Onboarding verifies a matching local submission and completed reply.
+  Interrupted, isolated or mismatched signals are insufficient. A fresh
+  installation waits for **Start monitoring**; prior Start/Pause is retained.
+  Unknown or damaged connection preferences block silent hook changes.
+- First check-in targets 60/45/25 active minutes from less to more often,
+  with follow-up targets of 70/55/35 more minutes and safeguards for overlapping
+  tasks, inactivity, delayed completions and duplicate reminders. See [PRD](PRD.md).
+- Help includes a build ID, a copyable public feedback link and clearer
+  troubleshooting. Private diagnostic export remains opt-in and local.
+- Verified locally: 235 Rust tests and 91 targeted Node tests (UI, Codex hook
+  and package); rustfmt, strict Clippy and optimized Apple silicon app build.
+  Verified all three license resources against source. This is not a signed
+  release or a clean-machine acceptance run. Older counts below are historical.
+- The maintainer is zly1203. Personal use at work is covered by the
+  [individual permission](INDIVIDUAL-USE.md). GitHub Issues and private
+  vulnerability reporting were confirmed enabled. Verify the public templates
+  after merge. [Artwork study](docs/sprout-artwork.md) is for the separate
+  site preview; the installed app icon is unchanged.
 
 ## Easy product review
 
@@ -389,14 +410,8 @@ is working and testable. Completing step 1 alone is not public-release readiness
   request is not an app update and does not replace an installed copy.
 - Obtain and configure the Developer ID Application identity and notarization
   credentials; no secret belongs in this repository.
-- Confirm the long-term production bundle identifier before the first signed
-  0.2.x release. The current identifier remains `com.breather.dev`.
-- Choose the public publisher/maintainer name and replace the Cargo author
-  placeholder (`you`) before signing the first public candidate.
-- Enable and test GitHub private vulnerability reporting before linking users
-  to the security-advisory form.
-- Confirm that the PolyForm Noncommercial license matches the intended beta
-  audience, especially if professional/workplace developers are invited.
+- Retain `com.breather.dev` for upgrade continuity; verify Developer ID
+  identity and the upgrade path on both architectures before distribution.
 - Produce and verify a signed, notarized, stapled universal candidate on clean
   Intel and Apple silicon Macs.
 - Complete every human gate in RELEASE.md, including upgrade, failure,

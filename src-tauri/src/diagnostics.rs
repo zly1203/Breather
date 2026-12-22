@@ -43,6 +43,9 @@ pub(crate) enum DiagnosticEvent {
     HookSetupCodexUnavailable,
     HookReviewRequired,
     HookSetupFailed,
+    CodexConnected,
+    NotificationFailed,
+    NotificationTestFailed,
     MonitoringEnabled,
     MonitoringPaused,
     ClaudeDisconnected,
@@ -74,6 +77,9 @@ enum DiagnosticEventName {
     HookSetupCodexUnavailable,
     HookReviewRequired,
     HookSetupFailed,
+    CodexConnected,
+    NotificationFailed,
+    NotificationTestFailed,
     MonitoringEnabled,
     MonitoringPaused,
     ClaudeDisconnected,
@@ -89,6 +95,7 @@ enum DiagnosticComponent {
     LocalServer,
     State,
     HookSetup,
+    Notifications,
     Monitoring,
     Diagnostics,
 }
@@ -110,6 +117,7 @@ enum DiagnosticErrorCode {
     ProcessPanicked,
     StatePersistenceUnavailable,
     HookSetupFailed,
+    NotificationSubmissionFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +250,24 @@ impl DiagnosticEvent {
                 outcome: Outcome::Failed,
                 error_code: Some(ErrorCode::HookSetupFailed),
             },
+            Self::CodexConnected => EventSpecification {
+                level: Level::Info,
+                name: Name::CodexConnected,
+                component: Component::HookSetup,
+                outcome: Outcome::Succeeded,
+                error_code: None,
+            },
+            Self::NotificationFailed | Self::NotificationTestFailed => EventSpecification {
+                level: Level::Warning,
+                name: if self == Self::NotificationTestFailed {
+                    Name::NotificationTestFailed
+                } else {
+                    Name::NotificationFailed
+                },
+                component: Component::Notifications,
+                outcome: Outcome::Failed,
+                error_code: Some(ErrorCode::NotificationSubmissionFailed),
+            },
             Self::MonitoringEnabled => EventSpecification {
                 level: Level::Info,
                 name: Name::MonitoringEnabled,
@@ -350,6 +376,9 @@ impl StoredDiagnosticEvent {
             }
             DiagnosticEventName::HookReviewRequired => DiagnosticEvent::HookReviewRequired,
             DiagnosticEventName::HookSetupFailed => DiagnosticEvent::HookSetupFailed,
+            DiagnosticEventName::CodexConnected => DiagnosticEvent::CodexConnected,
+            DiagnosticEventName::NotificationFailed => DiagnosticEvent::NotificationFailed,
+            DiagnosticEventName::NotificationTestFailed => DiagnosticEvent::NotificationTestFailed,
             DiagnosticEventName::MonitoringEnabled => DiagnosticEvent::MonitoringEnabled,
             DiagnosticEventName::MonitoringPaused => DiagnosticEvent::MonitoringPaused,
             DiagnosticEventName::ClaudeDisconnected => DiagnosticEvent::ClaudeDisconnected,
@@ -486,9 +515,9 @@ impl Diagnostics {
             path,
             is_primary_instance,
             now_utc_ms(),
-            env!("CARGO_PKG_VERSION"),
+            env!("BREATHER_BUILD_VERSION"),
         )
-        .unwrap_or_else(|_| Self::disabled(env!("CARGO_PKG_VERSION")))
+        .unwrap_or_else(|_| Self::disabled(env!("BREATHER_BUILD_VERSION")))
     }
 
     fn initialize_at(
@@ -554,7 +583,7 @@ impl Diagnostics {
     }
 
     pub(crate) fn unavailable() -> Self {
-        Self::disabled(env!("CARGO_PKG_VERSION"))
+        Self::disabled(env!("BREATHER_BUILD_VERSION"))
     }
 
     pub(crate) fn record(&self, event: DiagnosticEvent) {
@@ -1416,6 +1445,28 @@ mod tests {
         assert!(value.get("path").is_none());
         assert!(value.get("source_id").is_none());
         assert!(value.get("turn_id").is_none());
+    }
+
+    #[test]
+    fn connection_and_notification_results_use_only_typed_diagnostic_fields() {
+        for (event, key) in [
+            (DiagnosticEvent::CodexConnected, "codex_connected"),
+            (DiagnosticEvent::NotificationFailed, "notification_failed"),
+            (
+                DiagnosticEvent::NotificationTestFailed,
+                "notification_test_failed",
+            ),
+        ] {
+            let stored =
+                StoredDiagnosticEvent::new(event, TEST_NOW, env!("BREATHER_BUILD_VERSION"));
+            assert!(stored.is_valid_at(TEST_NOW));
+            let exported = serde_json::to_value(stored).unwrap();
+            assert_eq!(exported["event"], key);
+            assert!(exported.get("message").is_none());
+            if event != DiagnosticEvent::CodexConnected {
+                assert_eq!(exported["error_code"], "notification_submission_failed");
+            }
+        }
     }
 
     #[test]

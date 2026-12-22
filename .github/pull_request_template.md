@@ -4,7 +4,7 @@ Describe the user-visible outcome and why it is needed.
 
 ## Risk check
 
-- [ ] Existing Claude hooks and unrelated settings remain untouched.
+- [ ] Codex hook changes preserve user trust choices and unrelated settings. No live Claude access.
 - [ ] No prompt, response, transcript, project path, or secret is recorded.
 - [ ] Concurrent projects and duplicate or out-of-order events were considered.
 - [ ] State migration, failure recovery, and rollback were considered.
@@ -13,4 +13,5 @@ Describe the user-visible outcome and why it is needed.
 
 ## Evidence
 
-List commands run, test results, and screenshots when the UI changed.
+List checks run and results. For UI changes describe how to verify them
+with the local preview; do not include private screenshots or work content.

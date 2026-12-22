@@ -18,7 +18,7 @@
     tracking: scenario === "active" || scenario === "tired",
     setup: scenario === "error" ? "error" : awaitingSignal ? "review_required" : "ready",
     provider: "codex",
-    app_version: "0.2.0",
+    app_version: "0.2.0+preview",
     last_signal_at: firstRun || awaitingSignal ? null : Date.now(),
     history: "ready",
   };
@@ -31,7 +31,7 @@
     for (const callback of listeners.get("session-updated") || []) callback({});
   });
   const tell = (text) => parent.postMessage({ type: "breather-preview", text }, location.origin);
-  // This preview-only button simulates the authenticated signal that the
+  // This preview-only button simulates the completed local Codex reply the
   // desktop app waits for. It does not open or send anything to Codex.
   window.addEventListener("message", (event) => {
     if (event.origin !== location.origin || event.source !== parent ||
@@ -39,7 +39,7 @@
     status.setup = "ready";
     status.last_signal_at = Date.now();
     tell(status.configured
-      ? "已模拟收到 Codex 信号，已按上次选择恢复监测。不需要重新设置，也没有发送真实消息。"
+      ? "已模拟本地 Codex 完成回复，已按上次选择恢复监测。不需要重新设置，也没有发送真实消息。"
       : "已模拟连接成功，监测仍然关闭。可以直接点 Start monitoring 开始，也可以先调整提醒频率。");
     notify();
   });
@@ -48,7 +48,7 @@
       invoke: async (command, args = {}) => {
         switch (command) {
           case "get_monitoring_status": return { ...status };
-          case "get_session_stats": return session ? { ...session } : null;
+          case "get_session_stats": return session ? { ...session } : { active: false, character: "idle" };
           case "get_today_total": return total;
           case "get_intensity": return level;
           case "set_intensity":
@@ -91,7 +91,7 @@
           case "reconnect_codex":
             status.setup = "review_required";
             status.last_signal_at = null;
-            tell("已模拟安装 Codex 连接。下一步需在 Codex 的 Settings → Hooks 确认 Breather，再发送一条消息；这只是预览，没有改动真实配置。");
+            tell("已模拟安装 Codex 连接。下一步在 Codex 的 Settings → Hooks 只信任 Breather 的四项，再在本地任务发送消息并等回复结束。这只是预览，没有改动真实配置。");
             notify();
             return;
           case "disconnect_codex":

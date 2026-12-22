@@ -35,13 +35,14 @@ details are made public.
 - Codex setup changes preserve unrelated hooks and fail conservatively. Hook
   trust is user-owned; Breather must not grant or bypass it. The current desktop
   build does not invoke Claude setup code or access its configuration.
-- Release builds use a hardened runtime, Developer ID signature, secure
+- Public releases must pass hardened runtime, Developer ID signature, secure
   timestamp, Apple notarization, and stapling.
 - Release artifacts include SHA-256 checksums and build-provenance attestation.
 - CI checks formatting, lint, tests, dependency changes, advisories, accidental
   credential patterns, package contents, and version consistency.
-- Release credentials live only in protected GitHub Actions secrets and are
-  never stored in the repository or diagnostic output.
+- CI release credentials must be scoped to the protected release environment,
+  never stored in the repository or diagnostic output. Unsigned CI builds
+  are not uploaded.
 
 ## Boundaries
 

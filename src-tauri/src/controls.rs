@@ -11,6 +11,8 @@ const PERSISTENCE_UNAVAILABLE: &str =
 const WRITE_PENDING: &str =
     "Breather could not save this change. Your previous setting is still active.";
 const SAVE_DIALOG_UNAVAILABLE: &str = "The save window could not be opened.";
+const NOTIFICATION_TEST_FAILED: &str =
+    "Couldn’t send a test. Check System Settings → Notifications → Breather.";
 
 fn local_destination(selected: Option<FilePath>) -> Result<Option<String>, String> {
     selected
@@ -60,12 +62,28 @@ pub fn set_launch_at_login(app_handle: AppHandle, enabled: bool) -> Result<(), S
 }
 
 #[tauri::command]
-pub fn test_notification(app_handle: AppHandle) {
-    server::send_notification(
-        &app_handle,
-        "Breather notifications are ready",
-        "This is a test. Breather will use notifications for gentle break reminders.",
-    );
+pub async fn test_notification(
+    app_handle: AppHandle,
+    diagnostics: tauri::State<'_, Arc<Diagnostics>>,
+) -> Result<(), String> {
+    let submitted = tokio::task::spawn_blocking(move || {
+        server::send_notification_now(
+            &app_handle,
+            "Breather notifications are ready",
+            "This is a test. Breather will use notifications for gentle break reminders.",
+        )
+    })
+    .await
+    .unwrap_or(false);
+    notification_test_result(submitted, &diagnostics)
+}
+
+fn notification_test_result(submitted: bool, diagnostics: &Diagnostics) -> Result<(), String> {
+    if submitted {
+        return Ok(());
+    }
+    diagnostics.record(DiagnosticEvent::NotificationTestFailed);
+    Err(NOTIFICATION_TEST_FAILED.to_owned())
 }
 
 #[tauri::command]
@@ -104,11 +122,22 @@ mod tests {
             PERSISTENCE_UNAVAILABLE,
             WRITE_PENDING,
             SAVE_DIALOG_UNAVAILABLE,
+            NOTIFICATION_TEST_FAILED,
         ] {
             assert!(!message.contains('/'));
             assert!(!message.contains("state.json"));
             assert!(!message.contains("settings.json"));
         }
+    }
+
+    #[test]
+    fn notification_test_only_succeeds_if_submitted() {
+        let diagnostics = Diagnostics::unavailable();
+        assert_eq!(notification_test_result(true, &diagnostics), Ok(()));
+        assert_eq!(
+            notification_test_result(false, &diagnostics),
+            Err(NOTIFICATION_TEST_FAILED.to_owned())
+        );
     }
 
     #[test]
