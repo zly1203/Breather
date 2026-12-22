@@ -22,8 +22,13 @@
 - The maintainer is zly1203. Personal use at work is covered by the
   [individual permission](INDIVIDUAL-USE.md). GitHub Issues and private
   vulnerability reporting were confirmed enabled. Verify the public templates
-  after merge. [Artwork study](docs/sprout-artwork.md) is for the separate
-  site preview; the installed app icon is unchanged.
+  after merge. [Sprout artwork](docs/sprout-artwork.md) now supplies the
+  website, desktop icon and monochrome menu bar silhouette. Rebuild these
+  desktop resources with `tools/build-icons.sh` using librsvg and Tauri.
+- GitHub configuration verified: main requires the three CI checks with
+  strict updates, including for admins. The macos-release environment allows
+  only main, requires approval by zly1203 and disallows administrator bypass.
+  These settings do not provide Apple credentials or publish a release.
 
 ## Easy product review
 

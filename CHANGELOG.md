@@ -38,6 +38,8 @@ not development snapshots.
 
 ### Changed
 
+- The app icon and menu bar now use the same two-leaf sprout as the site,
+  with a monochrome silhouette that follows macOS appearance.
 - The first gentle check-in tracks the **Remind me** slider, from 60 minutes
   at **Less often** through the usual 45 to 25 at **More often**. It waits
   for a reply to finish, even with multiple projects running.
