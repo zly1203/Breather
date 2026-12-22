@@ -13,7 +13,7 @@ native notification acceptance are still pending.
 
 Run `npm run preview`, then open `http://127.0.0.1:18743` on this Mac.
 The review page serves the actual `ui/` files in a 320×420 frame with simulated
-data and selectable states: first Start, Codex hook review, monitoring with/without activity,
+data and selectable states: first connection, ready to start, monitoring with/without activity,
 tired, Paused, setup error, and a pause-problem demonstration that opens the
 actual failed-action result immediately. Buttons and the slider are interactive. Scenario
 selection resets the example, so destructive controls affect only sample data.
@@ -316,10 +316,35 @@ for the dated competitive and evidence review.
   This is a local test build. It has not been notarized or published.
   - App binary SHA-256 `2b3fbf353c4fe7a7b2678708f6fbe97083ea51bb9dfb1faf1efbf0d511cd06a5`
   - DMG SHA-256 `5210e4c3b7343d96eb92f0a062491e79ea98ba431bb62e3c6686508fb27df53e`
-- The local project is registered. Codex listed all four Breather hooks
-  with no errors or warnings, awaiting user trust. Monitoring remains off.
-  Confirm the desktop list with the user and verify a real interaction
-  after Start and review. No screenshots, Chrome access, or live Claude use.
+- Codex listed all four hooks with no errors or warnings. The user subsequently
+  saw the list, reviewed the hooks, and reported that monitoring started on
+  returning to Breather without a separate Start. Activity reached the app.
+  Diagnostics confirm activation but do not record individual clicks.
+  The [hosted checks for e91272e](https://github.com/zly1203/Breather/actions/runs/51065093401) passed.
+
+## Separate connection and first Start on 2026-12-22
+
+- Supersedes the December 18–19 pending Start behavior. **Connect Codex** opens
+  the guide only. A verified signal restores the slider and shows **Ready to
+  start**. Only **Start monitoring** saves the selected level and enables first
+  use. The two controls share a visual position but use separate elements to
+  prevent a delayed Connect click from becoming a Start.
+- No automatic start on refresh, settings load, or project selection.
+  Existing enabled and paused preferences are retained. The preview now
+  opens on first connection and can simulate readiness without live hooks.
+- All 215 Node tests passed, including 46 UI tests. Verified repository
+  checks, the served preview assets, an optimized Apple-silicon build,
+  its ad-hoc signature and DMG integrity. Native backend and hook code are
+  unchanged from the previous build. Native first use still needs a clean
+  profile to verify the full flow without resetting an existing user's data.
+- Updated and restarted the local test app. The previous app and DMG are
+  recoverable in Trash. State, history, monitoring preference and Codex hooks
+  were unchanged across the upgrade. The new process served authenticated
+  status on loopback. A normal macOS termination recorded a clean exit but
+  kept the current work block open across restart. Verify time accounting for
+  missing terminal events during downtime as part of the restart checks.
+  - App binary SHA-256 `e6355be8d699076ef55f86d7e22be8f2fcb074a3d74b9868d27146024097154c`
+  - DMG SHA-256 `3ae23f61b86141190cdd41cdc04af635477948d9b90a032393f4458ac1f2c2ad`
 
 ## Close-out sequence and acceptance criteria
 

@@ -5,6 +5,7 @@ const slider = document.getElementById("intensity-slider");
 const blobContainer = document.getElementById("blob-container");
 const monitoringStatus = document.getElementById("monitoring-status");
 const intensitySaveStatus = document.getElementById("intensity-save-status");
+const connectCodexButton = document.getElementById("connect-codex");
 const startMonitoringButton = document.getElementById("start-monitoring");
 const footerLine = document.getElementById("footer-line");
 const activityCard = document.getElementById("activity-card");
@@ -48,7 +49,8 @@ let latestMonitoringState = null;
 let pauseNeedsPersistence = false;
 let intensityFeedbackTimer = null;
 const PAUSE_RESTART_WARNING = "Paused. Keep Breather open for now. If you quit and reopen it, monitoring may turn back on.";
-const CODEX_REVIEW_INSTRUCTIONS = "In Codex: Settings → Hooks. Review Breather if requested, then send a message. List empty? Use Open Codex project.";
+const CODEX_REVIEW_INSTRUCTIONS = "In Codex, open Settings → Hooks. Trust Breather’s hooks and send a message. Go back to click Start monitoring.";
+const CODEX_PROJECT_OPENED = "Project opened. Reload Hooks in Codex, then review Breather.";
 const CODEX_WAITING_INSTRUCTIONS = "Send a message in Codex. If no signal arrives, check Settings → Hooks.";
 const CONNECTION_COPY = "Breather never saves your chats.";
 let onboardingComplete = false;
@@ -60,9 +62,8 @@ let destructiveResetTimer = null;
 let refreshPromise = null;
 let refreshRequested = false;
 let supportRefreshRevision = 0;
-// A deliberate Start may wait for Codex's real signal in this window only.
-// Never persist pending consent, grant hook trust, or synthesize that signal.
-let firstStartRequested = false;
+// This only controls the guide. Connecting never queues a monitoring request.
+let connectionGuideVisible = false;
 let startInProgress = false;
 let projectOpenInProgress = false;
 
@@ -114,10 +115,9 @@ function renderBlob() {
 
 function updateMonitoringStatus(status) {
   latestMonitoringState = status;
-  if (firstStartRequested && !startInProgress && (
-    status?.configured || hasStorageIssue() ||
-    !["review_required", "ready"].includes(status?.setup)
-  )) firstStartRequested = false;
+  if (status?.configured || status?.setup !== "review_required" || hasStorageIssue()) {
+    connectionGuideVisible = false;
+  }
   // A general history error does not mean the user's pause was lost. Only
   // retain this warning after an observed failed Pause in this UI.
   if (status?.enabled || status?.history === "ready") {
@@ -145,7 +145,7 @@ function updateMonitoringStatus(status) {
 
   if (status.setup === "ready") {
     if (!status.configured) {
-      setMonitoringMessage("Ready to monitor", "ok");
+      setMonitoringMessage("Ready to start", "checking");
     } else if (pauseNeedsPersistence) {
       setMonitoringMessage("Paused · Keep Breather open", "attention");
     } else if (hasStorageIssue()) {
@@ -163,7 +163,7 @@ function updateMonitoringStatus(status) {
   } else if (status.setup === "disconnect_error") {
     setMonitoringMessage("Codex disconnect needs attention", "error");
   } else if (status.setup === "review_required") {
-    setMonitoringMessage(status.configured ? "Waiting for Codex" : firstStartRequested ? "Connect Codex" : "Not started", "checking");
+    setMonitoringMessage(status.configured ? "Waiting for Codex" : connectionGuideVisible ? "Connect Codex" : "Not started", "checking");
   } else if (status.setup === "codex_not_found") {
     setMonitoringMessage(
       status.configured ? "Codex connection needs attention" : "Open Codex to connect",
@@ -177,7 +177,6 @@ function updateMonitoringStatus(status) {
 
   updateStartControl();
   if (supportVisible) renderSupportStatus(status);
-  if (firstStartRequested && status.setup === "ready") void startMonitoring();
 }
 
 function setMonitoringMessage(text, tone) {
@@ -201,12 +200,25 @@ function updateIntensitySaveStatus(text = "", tone = "neutral") {
 function updateStartControl() {
   const setup = latestMonitoringState?.setup;
   const configured = isMonitoringConfigured();
-  activityCard.hidden = firstStartRequested;
-  intensityGroup.hidden = firstStartRequested;
-  connectionCard.hidden = !firstStartRequested;
-  cancelConnectionButton.disabled = startInProgress;
+  activityCard.hidden = connectionGuideVisible;
+  intensityGroup.hidden = connectionGuideVisible;
+  connectionCard.hidden = !connectionGuideVisible;
   openCodexProjectButton.disabled = startInProgress || projectOpenInProgress;
   openSupportButton.disabled = startInProgress || projectOpenInProgress;
+  // Separate buttons keep a Connect click from becoming a Start if a signal
+  // arrives between pressing and releasing the mouse or keyboard.
+  const needsConnection = !configured && setup === "review_required";
+  connectCodexButton.hidden = !needsConnection;
+  connectCodexButton.disabled = !needsConnection || connectionGuideVisible ||
+    startInProgress || projectOpenInProgress || !intensityLoaded || hasStorageIssue();
+  if (needsConnection) {
+    connectCodexButton.textContent = projectOpenInProgress ? "Opening Codex…"
+      : connectionGuideVisible ? "Waiting for Codex" : "Connect Codex";
+    startMonitoringButton.hidden = true;
+    startMonitoringButton.disabled = true;
+    footerLine.hidden = true;
+    return;
+  }
   if (startInProgress || projectOpenInProgress) {
     startMonitoringButton.hidden = false;
     startMonitoringButton.disabled = true;
@@ -238,8 +250,8 @@ function updateStartControl() {
     startMonitoringButton.disabled = false;
     startMonitoringButton.textContent = "Retry disconnect";
   } else if (setup === "review_required") {
-    startMonitoringButton.disabled = configured || firstStartRequested || !intensityLoaded || hasStorageIssue();
-    startMonitoringButton.textContent = configured || firstStartRequested ? "Waiting for Codex" : "Start monitoring";
+    startMonitoringButton.disabled = true;
+    startMonitoringButton.textContent = "Waiting for Codex";
   } else if (setup === "codex_not_found" || setup === "error") {
     startMonitoringButton.disabled = false;
     startMonitoringButton.textContent = "Retry setup";
@@ -301,7 +313,6 @@ async function loadIntensity() {
     intensityLoaded = true;
     updateIntensitySaveStatus();
     updateStartControl();
-    if (firstStartRequested && latestMonitoringState?.setup === "ready") void startMonitoring();
   } catch {
     updateIntensitySaveStatus("Unavailable", "error");
   }
@@ -399,7 +410,8 @@ function renderSupportStatus(status) {
     supportCodex.textContent = codexLabels[status.setup] || "Checking";
     supportLastSignal.textContent = formatSignalTime(status.last_signal_at);
     supportHistory.textContent = historyStatusLabel(status.history);
-    toggleMonitoringButton.textContent = status.enabled ? "Pause monitoring" : "Resume monitoring";
+    toggleMonitoringButton.textContent = !status.configured ? "Not started"
+      : status.enabled ? "Pause monitoring" : "Resume monitoring";
     // A running monitor must always remain pausable, even while Codex setup
     // is being checked or needs repair. Only Resume depends on a ready hook.
     toggleMonitoringButton.disabled =
@@ -420,8 +432,10 @@ function renderSupportStatus(status) {
       status.setup === "codex_not_found";
     if (status.setup === "review_required" && !supportFeedback.textContent) {
       setSupportFeedback(codexConnectionInstructions());
-    } else if (status.setup !== "review_required" && [CODEX_REVIEW_INSTRUCTIONS, CODEX_WAITING_INSTRUCTIONS].includes(supportFeedback.textContent)) {
-      setSupportFeedback(status.setup === "ready" ? "Codex connected." : "", status.setup === "ready" ? "ok" : "neutral");
+    } else if (status.setup !== "review_required" &&
+      [CODEX_REVIEW_INSTRUCTIONS, CODEX_WAITING_INSTRUCTIONS, CODEX_PROJECT_OPENED].includes(supportFeedback.textContent)) {
+      const connected = status.configured ? "Codex connected." : "Codex connected. Go back and click Start monitoring.";
+      setSupportFeedback(status.setup === "ready" ? connected : "", status.setup === "ready" ? "ok" : "neutral");
     }
   }
 }
@@ -450,7 +464,7 @@ async function refreshSupport() {
 
 function showSupport(show) {
   if (startInProgress || projectOpenInProgress) return;
-  if (show && firstStartRequested) cancelFirstStart();
+  if (show && connectionGuideVisible) closeConnectionGuide();
   supportVisible = show;
   dashboardView.hidden = show;
   supportView.hidden = !show;
@@ -671,23 +685,22 @@ clearHistoryButton.addEventListener("click", async () => {
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   if (supportVisible) showSupport(false);
-  else if (firstStartRequested) cancelFirstStart();
+  else if (connectionGuideVisible) closeConnectionGuide();
 });
 
 slider.addEventListener("input", () => scheduleIntensitySave());
 slider.addEventListener("change", () => scheduleIntensitySave(0));
 
-function cancelFirstStart() {
-  if (startInProgress) return;
-  firstStartRequested = false;
+function closeConnectionGuide() {
+  connectionGuideVisible = false;
   updateMonitoringStatus(latestMonitoringState);
-  startMonitoringButton.focus();
+  connectCodexButton.focus();
 }
 
-cancelConnectionButton.addEventListener("click", cancelFirstStart);
+cancelConnectionButton.addEventListener("click", closeConnectionGuide);
 
 openCodexProjectButton.addEventListener("click", () => {
-  if (firstStartRequested) return openCodexProject();
+  if (connectionGuideVisible) return openCodexProject();
 });
 
 async function openCodexProject() {
@@ -700,37 +713,39 @@ async function openCodexProject() {
     // The native picker opens only the project the user chooses. It does not
     // edit Codex's private state, approve hooks, or send a model request.
     const opened = await invoke("open_codex_project");
-    if (fromSupport) {
+    if (fromSupport && latestMonitoringState?.setup === "review_required") {
       setSupportFeedback(opened
-        ? "Project opened. Reload Hooks in Codex, then review Breather."
+        ? CODEX_PROJECT_OPENED
         : "No folder selected. Monitoring is unchanged.");
-    } else if (firstStartRequested) {
-      if (!opened) cancelFirstStart();
+    } else if (connectionGuideVisible) {
+      if (!opened) closeConnectionGuide();
       else connectionCopy.textContent = "Project opened. Reload Hooks in Codex.";
     }
   } catch {
-    cancelFirstStart();
-    if (fromSupport) setSupportFeedback("Couldn’t open Codex. Open a local project there, then check Hooks.", "error");
-    else updateIntensitySaveStatus("Couldn’t open Codex", "error");
+    if (fromSupport && latestMonitoringState?.setup === "review_required") {
+      setSupportFeedback("Couldn’t open Codex. Open a local project there, then check Hooks.", "error");
+    } else if (connectionGuideVisible) {
+      closeConnectionGuide();
+      updateIntensitySaveStatus("Couldn’t open Codex", "error");
+    }
   } finally {
     projectOpenInProgress = false;
     updateStartControl();
     if (fromSupport) renderSupportStatus(latestMonitoringState);
-    if (firstStartRequested && latestMonitoringState?.setup === "ready") void startMonitoring();
   }
 }
 
+connectCodexButton.addEventListener("click", () => {
+  if (connectCodexButton.disabled || connectCodexButton.hidden || supportVisible) return;
+  connectionCopy.textContent = CONNECTION_COPY;
+  connectionGuideVisible = true;
+  updateMonitoringStatus(latestMonitoringState);
+  cancelConnectionButton.focus();
+});
+
 startMonitoringButton.addEventListener("click", async () => {
-  if (startInProgress || projectOpenInProgress) return;
+  if (startMonitoringButton.disabled || startMonitoringButton.hidden || supportVisible) return;
   const setup = latestMonitoringState?.setup;
-  if (setup === "review_required" && !isMonitoringConfigured()) {
-    if (!intensityLoaded || hasStorageIssue() || firstStartRequested) return;
-    connectionCopy.textContent = CONNECTION_COPY;
-    firstStartRequested = true;
-    updateMonitoringStatus(latestMonitoringState);
-    cancelConnectionButton.focus();
-    return;
-  }
   if (setup !== "ready") {
     if (!setup || setup === "checking" || setup === "review_required") return;
 
@@ -742,14 +757,7 @@ startMonitoringButton.addEventListener("click", async () => {
     await refresh();
     return;
   }
-  await startMonitoring();
-});
-
-async function startMonitoring() {
-  if (startInProgress || projectOpenInProgress || latestMonitoringState?.setup !== "ready" || !intensityLoaded) return;
   if (hasStorageIssue()) {
-    firstStartRequested = false;
-    updateStartControl();
     updateIntensitySaveStatus("Check local storage in Help", "error");
     return;
   }
@@ -764,24 +772,17 @@ async function startMonitoring() {
     if (latestMonitoringState?.setup !== "ready" || hasStorageIssue()) return;
     await invoke("enable_monitoring");
     lastSavedIntensity = level;
-    onboardingComplete = true;
-    try {
-      localStorage.setItem("breather-codex-onboarding-v1", "complete");
-    } catch {}
     updateIntensitySaveStatus();
-    firstStartRequested = false;
     latestMonitoringState = { ...latestMonitoringState, configured: true, enabled: true };
     updateMonitoringStatus(latestMonitoringState);
     refresh();
   } catch {
-    firstStartRequested = false;
     updateIntensitySaveStatus("Couldn’t start", "error");
   } finally {
-    firstStartRequested = false;
     startInProgress = false;
     updateStartControl();
   }
-}
+});
 
 listen("session-updated", () => {
   refresh();

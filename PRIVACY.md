@@ -1,6 +1,6 @@
 # Breather privacy notice
 
-Effective for the 0.2.0 development candidate. Last updated: 2026-12-14.
+Effective for the 0.2.0 development candidate. Last updated: 2026-12-22.
 
 Breather is designed to work locally on your Mac. It does not require an
 account and the application does not include remote analytics, advertising,
@@ -18,9 +18,13 @@ text or writing it to disk. The payload forwarded to the app is limited to:
 - a short, installation-scoped one-way turn identifier for turn events.
 
 Breather uses these signals to calculate active time, interaction counts,
-breaks, and reminder eligibility. The app does not receive or store prompt text,
+breaks, and reminder eligibility. The hook does not send the app prompt text,
 model responses, transcripts, project names, project paths, source code,
 clipboard contents, or keystrokes.
+
+If you choose a folder in **Open Codex project**, Breather passes that path
+to the installed Codex app to open it. Breather does not save the path in
+activity history or diagnostics.
 
 ## Where data lives
 
@@ -56,6 +60,10 @@ under GitHub's privacy terms and the visibility of the place where you post it.
 Review attachments before sharing them.
 
 ## Your controls
+
+On first use, a verified signal confirms the connection. Breather keeps the
+last signal time in memory. It waits for you to click **Start monitoring**
+before recording activity. Later launches retain your monitoring preference.
 
 You can pause monitoring without removing the app. Removing Breather's hooks
 stops new Codex lifecycle signals while leaving history intact. Deleting local

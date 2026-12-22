@@ -31,8 +31,8 @@
   <h1>Breather · 进度与交互预览</h1>
   <p class="intro">当前优先完成 Codex，完整发布版仍在开发。下面直接加载当前 App 界面，所有数据和操作均为模拟，不会启动任何 AI 工具。</p>
   <nav aria-label="选择预览场景">
-    <button data-scene="start" aria-pressed="true">首次开始</button>
-    <button data-scene="review-required" aria-pressed="false">Codex 连接确认</button>
+    <button data-scene="review-required" aria-pressed="true">首次连接</button>
+    <button data-scene="start" aria-pressed="false">已连接，未开始</button>
     <button data-scene="waiting" aria-pressed="false">重开后等待信号</button>
     <button data-scene="on" aria-pressed="false">监测中 · 空闲</button>
     <button data-scene="active" aria-pressed="false">监测中 · 有活动</button>
@@ -43,13 +43,13 @@
   </nav>
   <div class="review">
     <div class="app">
-      <iframe title="Breather 当前界面 · 模拟数据" src="/app/index.html?scenario=start"></iframe>
+      <iframe title="Breather 当前界面 · 模拟数据" src="/app/index.html?scenario=review-required"></iframe>
       <p class="caption">App 内容尺寸 320 × 420，原有角色、字体与配色。<br>上方场景按钮和右侧说明只属于预览工具。</p>
     </div>
     <aside>
       <h2>你可以这样检查</h2>
-      <p id="hint" role="status">直接点 Start monitoring 就能用默认提醒强度开始。滑杆可随时调整，不是必填步骤。</p>
-      <button id="simulate-codex-signal" hidden>模拟已确认并发送消息</button>
+      <p id="hint" role="status">先点 Connect Codex，再点下方「模拟连接成功」。界面应该停在 Ready to start，等你点 Start monitoring。</p>
+      <button id="simulate-codex-signal">模拟连接成功</button>
       <h2>本轮已完成</h2>
       <ul>
         <li>暂停会取消尚未交给系统的旧提醒。</li>
@@ -70,10 +70,10 @@
   const frame = document.querySelector('iframe');
   const hint = document.getElementById('hint');
   const signalButton = document.getElementById('simulate-codex-signal');
-  let selectedScene = 'start';
+  let selectedScene = 'review-required';
   const tips = {
     start: '直接点 Start monitoring 就能用默认提醒强度开始。滑杆可随时调整，不是必填步骤。',
-    'review-required': '先点 Start monitoring 查看首次连接指引，再点下方按钮模拟 Codex 信号：收到信号后会完成刚才的开始请求。Not now 或打开 Help 可取消，不会擅自开始。这只是预览，不会连接真实 Codex。',
+    'review-required': hint.textContent,
     waiting: '重新打开 Breather 后，先等待一条 Codex 消息确认连接仍有效；不代表需要重新设置。如果没有收到信号，再检查 Settings → Hooks。点击下方按钮可模拟信号到达。',
     on: 'Monitoring 表示已开始监测。此刻没有新活动也仍然开启，不再切换 On / Active。点击 Help 可以暂停。',
     active: 'Remind me → Less often / More often，直接调节提醒多少。调整成功只短暂出现 Updated，然后恢复安静；没有额外的保存按钮。',
@@ -95,7 +95,7 @@
       document.querySelectorAll('[data-scene]').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
       selectedScene = button.dataset.scene;
       signalButton.hidden = !['review-required', 'waiting'].includes(selectedScene);
-      signalButton.textContent = selectedScene === 'waiting' ? '模拟收到 Codex 消息' : '模拟已确认并发送消息';
+      signalButton.textContent = selectedScene === 'waiting' ? '模拟收到 Codex 消息' : '模拟连接成功';
       frame.src = '/app/index.html?scenario=' + selectedScene;
       hint.textContent = tips[button.dataset.scene];
     });

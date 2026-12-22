@@ -45,12 +45,13 @@ Cloud-orchestrated tasks are not covered by this local integration.
 3. Launch Breather from Applications. It installs its four local Codex hooks
    while preserving unrelated hooks. It does not launch Claude or change
    Claude settings.
-4. In Codex, open **Settings → Hooks** and review Breather's hooks (CLI: `/hooks`).
-   Send a message in a local task. Breather waits for a verified signal rather
-   than assuming installation means the hooks are trusted.
-5. Wait for **Ready to monitor**, choose the reminder sensitivity, then
-   click **Start monitoring**. Events are acknowledged but not recorded
-   before Start.
+4. Click **Connect Codex** for instructions. In Codex, open **Settings → Hooks**
+   (CLI: `/hooks`), review the four entries pointing to `.breather/codex.sh`,
+   then send a message in a local task to confirm the connection.
+5. When Breather says **Ready to start**, keep the default or adjust the
+   reminder slider. Click **Start monitoring** to begin. The message used for
+   setup does not count as activity. If you already see **Ready to start**,
+   you can skip the connection guide.
 
 Do not bypass Gatekeeper with `xattr -cr`. Unsigned workflow artifacts are
 for internal testing, not public installation. The public v0.1.0 download is

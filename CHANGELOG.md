@@ -32,10 +32,10 @@ not development snapshots.
 
 ### Changed
 
-- First Start works with the default reminder strength. If Codex still needs
-  connection approval, a cancellable two-step guide replaces the cards; the
-  same-window Start completes after a real verified signal. Approval alone,
-  cancellation, and reopening never authorize a first Start.
+- **Connect Codex** opens setup instructions. After a verified signal, Breather
+  shows **Ready to start**. Activity recording begins only when you click
+  **Start monitoring**. You can keep the default reminder strength. Returning
+  users keep their existing monitoring or pause preference.
 - Stabilized compact dashboard sizing and preserved the 28px bottom inset
   without changing artwork, fonts, palette, or the 320×420 no-scroll window.
 - A single Monitoring label replaces On/Active. The slider reads Remind me /

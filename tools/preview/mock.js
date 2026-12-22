@@ -40,7 +40,7 @@
     status.last_signal_at = Date.now();
     tell(status.configured
       ? "已模拟收到 Codex 信号，已按上次选择恢复监测。不需要重新设置，也没有发送真实消息。"
-      : "已模拟收到 Codex 信号。若刚才点过 Start 且未取消，就会开始；否则仍等待你点 Start。没有发送真实消息。");
+      : "已模拟连接成功，监测仍然关闭。可以直接点 Start monitoring 开始，也可以先调整提醒频率。");
     notify();
   });
   window.__TAURI__ = {

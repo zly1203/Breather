@@ -22,8 +22,9 @@ as estimated tool activity, not human attention.
 ## Before reporting a problem
 
 1. Open Breather from the menu bar and check its monitoring status.
-2. Confirm that you clicked **Start monitoring** at least once and that
-   monitoring is not paused.
+2. If you see **Connect Codex**, click it for instructions. **Ready to start**
+   means the connection is working and monitoring is still off. Click
+   **Start monitoring** to begin, or **Resume monitoring** if paused.
 3. Check the Codex connection, last-signal, and local-storage rows under **Help**.
 4. If setup needs review, open **Codex → Settings → Hooks**, review Breather,
    then send a message in a local task (CLI: `/hooks`). Hooks must be reviewed
@@ -31,8 +32,8 @@ as estimated tool activity, not human attention.
    If Codex says **No hooks found**, use **List empty?** in Breather's first-start
    guide (or **Help → Open Codex project**) to choose an existing local project.
    Reopen Codex's Hooks settings or reload its list, then review Breather.
-   Opening a project neither approves hooks nor sends a message. Cancelling
-   the folder picker cancels a pending first Start; click Start again to retry.
+   Opening a project neither approves hooks nor sends a message. If you cancel
+   the folder picker, **Connect Codex** opens the guide again.
    Use **Repair Codex setup** for a reported setup error.
 5. Use **Send test notification** if activity is recorded but reminders never
    appear. macOS notification permission can also be changed in System

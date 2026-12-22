@@ -521,28 +521,53 @@ test("a previously enabled monitor waits neutrally for Codex without claiming se
   assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
 });
 
+function assertReadyToConnect(ui) {
+  assert.equal(ui.element("monitoring-status").textContent, "Not started");
+  assert.equal(ui.element("connect-codex").hidden, false);
+  assert.equal(ui.element("connect-codex").textContent, "Connect Codex");
+  assert.equal(ui.element("connect-codex").disabled, false);
+  assert.equal(ui.element("start-monitoring").hidden, true);
+  assert.equal(ui.element("start-monitoring").disabled, true);
+}
+
+function assertAwaitingFirstStart(ui) {
+  assert.equal(ui.element("monitoring-status").textContent, "Ready to start");
+  assert.equal(ui.element("monitoring-status").dataset.tone, "checking");
+  assert.equal(ui.element("connect-codex").hidden, true);
+  assert.equal(ui.element("connect-codex").disabled, true);
+  assert.equal(ui.element("start-monitoring").hidden, false);
+  assert.equal(ui.element("start-monitoring").textContent, "Start monitoring");
+  assert.equal(ui.element("start-monitoring").disabled, false);
+  assert.equal(ui.element("connection-card").hidden, true);
+  assert.equal(ui.element("activity-card").hidden, false);
+  assert.equal(ui.element("intensity-group").hidden, false);
+  assert.equal(ui.backend.monitoring.configured, false);
+  assert.equal(ui.backend.monitoring.enabled, false);
+  assert.equal(ui.calls.some(({ command }) => ["set_intensity", "enable_monitoring"].includes(command)), false);
+}
+
 test("the first Codex signal alone does not start monitoring", async () => {
   const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
   await ui.flush();
-  assert.equal(ui.element("monitoring-status").textContent, "Not started");
-  assert.equal(ui.element("start-monitoring").textContent, "Start monitoring");
-  assert.equal(ui.element("start-monitoring").disabled, false);
+  assertReadyToConnect(ui);
   ui.element("open-support").dispatch("click");
   await ui.flush();
   assert.equal(ui.element("support-monitoring").textContent, "Not started");
-  assert.match(ui.element("support-feedback").textContent, /Review Breather if requested, then send a message/);
+  assert.match(ui.element("support-feedback").textContent, /Settings → Hooks/);
+  assert.match(ui.element("support-feedback").textContent, /Start monitoring/);
   assert.equal(ui.element("toggle-monitoring").disabled, true);
 
   ui.backend.monitoring.setup = "ready";
   ui.backend.monitoring.last_signal_at = Date.now();
   await ui.call("refresh()");
-  assert.equal(ui.element("monitoring-status").textContent, "Ready to monitor");
-  assert.equal(ui.element("start-monitoring").textContent, "Start monitoring");
-  assert.equal(ui.element("start-monitoring").disabled, false);
   assert.equal(ui.element("support-codex").textContent, "Connected");
   assert.equal(ui.element("support-last-signal").textContent, "Just now");
-  assert.equal(ui.element("support-feedback").textContent, "Codex connected.");
-  assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
+  assert.match(ui.element("support-feedback").textContent, /Codex connected/i);
+  assert.match(ui.element("support-feedback").textContent, /Start monitoring/);
+  assert.equal(ui.element("toggle-monitoring").disabled, true);
+  await ui.element("toggle-monitoring").dispatch("click");
+  ui.element("close-support").dispatch("click");
+  assertAwaitingFirstStart(ui);
 
   ui.element("intensity-slider").value = "64";
   await ui.element("start-monitoring").dispatch("click");
@@ -553,22 +578,33 @@ test("the first Codex signal alone does not start monitoring", async () => {
   assert.equal(ui.element("monitoring-status").textContent, "Monitoring");
 });
 
-test("first Start offers a cancellable connection panel and needs no strength adjustment", async () => {
+test("Connect Codex ends at Ready to start until the user explicitly starts with default strength", async () => {
   const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
   await ui.flush();
   assert.equal(ui.element("connection-card").hidden, true);
-  await ui.element("start-monitoring").dispatch("click");
+  assertReadyToConnect(ui);
+  await ui.element("connect-codex").dispatch("click");
   assert.equal(ui.element("connection-card").hidden, false);
+  assert.match(html, /class="connection-steps".*?click Start monitoring.*?<\/ol>/s);
   assert.equal(ui.element("activity-card").hidden, true);
   assert.equal(ui.element("intensity-group").hidden, true);
+  assert.equal(ui.element("start-monitoring").hidden, true);
   assert.equal(ui.element("start-monitoring").disabled, true);
+  assert.equal(ui.element("connect-codex").disabled, true);
+  assert.equal(ui.element("connect-codex").textContent, "Waiting for Codex");
   assert.equal(ui.element("cancel-connection").disabled, false);
   assert.equal(ui.element("monitoring-status").textContent, "Connect Codex");
   assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
 
-  await ui.element("start-monitoring").dispatch("click");
+  await ui.element("connect-codex").dispatch("click");
   ui.backend.monitoring.setup = "ready";
   await ui.call("refresh()");
+  await ui.call("refresh()");
+  ui.runTimers();
+  await ui.flush();
+  assertAwaitingFirstStart(ui);
+
+  await ui.element("start-monitoring").dispatch("click");
   await ui.flush();
   const actions = ui.calls.filter(({ command }) => ["set_intensity", "enable_monitoring"].includes(command));
   assert.deepEqual(actions.map(({ command }) => command), ["set_intensity", "enable_monitoring"]);
@@ -580,7 +616,37 @@ test("first Start offers a cancellable connection panel and needs no strength ad
   assert.equal(ui.element("monitoring-status").textContent, "Monitoring");
 });
 
-test("Not now, Escape, and opening Help cancel a pending first Start", async () => {
+test("a delayed Connect click arriving after Codex becomes ready cannot act as Start", async () => {
+  const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
+  await ui.flush();
+  assertReadyToConnect(ui);
+  const connect = ui.element("connect-codex");
+  ui.backend.monitoring.setup = "ready";
+  await ui.call("refresh()");
+  await connect.dispatch("click");
+  await ui.flush();
+  assertAwaitingFirstStart(ui);
+});
+
+test("connecting preserves the selected strength without saving it before Start", async () => {
+  const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
+  await ui.flush();
+  const slider = ui.element("intensity-slider");
+  slider.value = "71";
+  slider.dispatch("change");
+  await ui.element("connect-codex").dispatch("click");
+  ui.backend.monitoring.setup = "ready";
+  await ui.call("refresh()");
+  ui.runTimers();
+  await ui.flush();
+  assertAwaitingFirstStart(ui);
+  assert.equal(slider.value, "71");
+  await ui.element("start-monitoring").dispatch("click");
+  assert.equal(ui.backend.intensity, 71);
+  assert.equal(ui.backend.monitoring.enabled, true);
+});
+
+test("Not now, Escape, and opening Help dismiss the connection guide without starting", async () => {
   for (const cancel of [
     (ui) => ui.element("cancel-connection").dispatch("click"),
     (ui) => ui.key("Escape"),
@@ -588,28 +654,26 @@ test("Not now, Escape, and opening Help cancel a pending first Start", async () 
   ]) {
     const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
     await ui.flush();
-    await ui.element("start-monitoring").dispatch("click");
+    await ui.element("connect-codex").dispatch("click");
     cancel(ui);
     assert.equal(ui.element("connection-card").hidden, true);
+    assertReadyToConnect(ui);
     ui.backend.monitoring.setup = "ready";
     await ui.call("refresh()");
     await ui.flush();
-    assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
-    assert.equal(ui.backend.monitoring.enabled, false);
+    assertAwaitingFirstStart(ui);
   }
 });
 
-test("pending Start is not stored and cannot survive a new window", async () => {
+test("opening the connection guide never authorizes monitoring in a new window", async () => {
   const stored = {};
   const first = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false }, stored });
   await first.flush();
-  await first.element("start-monitoring").dispatch("click");
+  await first.element("connect-codex").dispatch("click");
   assert.deepEqual(stored, {});
   const next = createUi({ monitoring: { setup: "ready", configured: false, enabled: false }, stored });
   await next.flush();
-  assert.equal(next.element("connection-card").hidden, true);
-  assert.equal(next.backend.monitoring.enabled, false);
-  assert.equal(next.calls.some(({ command }) => command === "enable_monitoring"), false);
+  assertAwaitingFirstStart(next);
 });
 
 test("empty-list recovery opens only a chosen project and still waits for a real connection", async () => {
@@ -618,44 +682,45 @@ test("empty-list recovery opens only a chosen project and still waits for a real
   await ui.flush();
   await ui.element("open-codex-project").dispatch("click");
   assert.equal(ui.calls.some(({ command }) => command === "open_codex_project"), false);
-  await ui.element("start-monitoring").dispatch("click");
+  await ui.element("connect-codex").dispatch("click");
   await ui.element("open-codex-project").dispatch("click");
   assert.equal(ui.calls.filter(({ command }) => command === "open_codex_project").length, 1);
   assert.equal(ui.element("connection-card").hidden, false);
   assert.equal(ui.element("connection-copy").textContent, "Project opened. Reload Hooks in Codex.");
   assert.equal(ui.calls.some(({ command }) => ["retry_monitoring_setup", "enable_monitoring"].includes(command)), false);
   assert.equal(ui.backend.monitoring.enabled, false);
+  ui.backend.monitoring.setup = "ready";
+  await ui.call("refresh()");
+  assertAwaitingFirstStart(ui);
 });
 
-test("cancelling a folder picker cancels pending Start, even if the connection became ready", async () => {
+test("cancelling a folder picker leaves monitoring off when the connection became ready", async () => {
   const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
   const picker = deferred();
   ui.handlers.set("open_codex_project", () => picker.promise);
   await ui.flush();
-  await ui.element("start-monitoring").dispatch("click");
+  await ui.element("connect-codex").dispatch("click");
   const opening = ui.element("open-codex-project").dispatch("click");
   ui.backend.monitoring.setup = "ready";
   await ui.call("refresh()");
   picker.resolve(false);
   await opening;
   await ui.flush();
-  assert.equal(ui.element("connection-card").hidden, true);
-  assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
-  assert.equal(ui.backend.monitoring.enabled, false);
+  assertAwaitingFirstStart(ui);
 });
 
-test("project-opening failures require a new Start and do not retry or enable automatically", async () => {
+test("project-opening failures never retry or start monitoring automatically", async () => {
   const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
   ui.handlers.set("open_codex_project", () => { throw new Error("launcher unavailable"); });
   await ui.flush();
-  await ui.element("start-monitoring").dispatch("click");
+  await ui.element("connect-codex").dispatch("click");
   await ui.element("open-codex-project").dispatch("click");
   assert.equal(ui.element("connection-card").hidden, true);
   assert.equal(ui.element("intensity-save-status").textContent, "Couldn’t open Codex");
-  assert.equal(ui.element("start-monitoring").disabled, false);
+  assertReadyToConnect(ui);
   ui.backend.monitoring.setup = "ready";
   await ui.call("refresh()");
-  assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
+  assertAwaitingFirstStart(ui);
   assert.equal(ui.calls.filter(({ command }) => command === "open_codex_project").length, 1);
   await ui.element("start-monitoring").dispatch("click");
   assert.equal(ui.backend.monitoring.enabled, true);
@@ -666,11 +731,12 @@ test("repeated project clicks cannot overlap and Not now remains effective while
   const picker = deferred();
   ui.handlers.set("open_codex_project", () => picker.promise);
   await ui.flush();
-  await ui.element("start-monitoring").dispatch("click");
+  await ui.element("connect-codex").dispatch("click");
   const opening = ui.element("open-codex-project").dispatch("click");
   await ui.call("refresh()");
   await ui.element("open-codex-project").dispatch("click");
   await ui.element("repair-setup").dispatch("click");
+  await ui.element("connect-codex").dispatch("click");
   await ui.element("start-monitoring").dispatch("click");
   assert.equal(ui.calls.filter(({ command }) => command === "open_codex_project").length, 1);
   assert.equal(ui.element("open-support").disabled, true);
@@ -682,24 +748,28 @@ test("repeated project clicks cannot overlap and Not now remains effective while
   picker.resolve(true);
   await opening;
   await ui.flush();
-  assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
+  assertAwaitingFirstStart(ui);
   assert.equal(ui.element("open-support").disabled, false);
 });
 
-test("a pending first Start waits until the project opener returns before enabling exactly once", async () => {
+test("connection during project selection waits for explicit Start even after the picker succeeds", async () => {
   const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
   const picker = deferred();
   ui.handlers.set("open_codex_project", () => picker.promise);
   await ui.flush();
-  await ui.element("start-monitoring").dispatch("click");
+  await ui.element("connect-codex").dispatch("click");
   const opening = ui.element("open-codex-project").dispatch("click");
   ui.backend.monitoring.setup = "ready";
   await ui.call("refresh()");
   await ui.call("refresh()");
+  assert.equal(ui.element("start-monitoring").disabled, true);
+  await ui.element("start-monitoring").dispatch("click");
   assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
   picker.resolve(true);
   await opening;
   await ui.flush();
+  assertAwaitingFirstStart(ui);
+  await ui.element("start-monitoring").dispatch("click");
   assert.equal(ui.calls.filter(({ command }) => command === "enable_monitoring").length, 1);
   assert.equal(ui.backend.monitoring.enabled, true);
 });
@@ -721,6 +791,8 @@ test("project recovery from Help neither reinstalls hooks nor changes the monito
     await opening;
     ui.backend.monitoring.setup = "ready";
     await ui.call("refresh()");
+    assert.match(ui.element("support-feedback").textContent, /Codex connected/);
+    assert.equal(ui.element("support-feedback").textContent.includes("Start monitoring"), !configured);
     assert.equal(ui.calls.filter(({ command }) => command === "open_codex_project").length, 1);
     assert.equal(ui.calls.some(({ command }) => ["retry_monitoring_setup", "enable_monitoring"].includes(command)), false);
     assert.equal(ui.backend.monitoring.enabled, false);
@@ -728,13 +800,13 @@ test("project recovery from Help neither reinstalls hooks nor changes the monito
   }
 });
 
-test("setup or storage trouble during project opening cancels pending Start permanently", async () => {
+test("recovering from setup or storage trouble during project opening leaves monitoring off", async () => {
   for (const trouble of [{ setup: "disconnected" }, { setup: "error" }, { history: "protected" }]) {
     const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
     const picker = deferred();
     ui.handlers.set("open_codex_project", () => picker.promise);
     await ui.flush();
-    await ui.element("start-monitoring").dispatch("click");
+    await ui.element("connect-codex").dispatch("click");
     const opening = ui.element("open-codex-project").dispatch("click");
     Object.assign(ui.backend.monitoring, trouble);
     await ui.call("refresh()");
@@ -743,11 +815,11 @@ test("setup or storage trouble during project opening cancels pending Start perm
     await opening;
     await ui.call("refresh()");
     await ui.flush();
-    assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
+    assertAwaitingFirstStart(ui);
   }
 });
 
-test("setup or storage trouble cancels pending Start instead of enabling later", async () => {
+test("setup or storage trouble dismisses the guide and recovery never enables monitoring", async () => {
   for (const trouble of [
     { setup: "error" }, { setup: "disconnected" }, { setup: "disconnect_error" },
     { setup: "codex_not_found" }, { setup: "checking" },
@@ -756,7 +828,7 @@ test("setup or storage trouble cancels pending Start instead of enabling later",
   ]) {
     const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
     await ui.flush();
-    await ui.element("start-monitoring").dispatch("click");
+    await ui.element("connect-codex").dispatch("click");
     Object.assign(ui.backend.monitoring, trouble);
     await ui.call("refresh()");
     assert.equal(ui.element("connection-card").hidden, true);
@@ -772,9 +844,11 @@ test("repeated ready signals during Start cannot cause duplicate saves or enable
   await ui.flush();
   const save = deferred();
   ui.handlers.set("set_intensity", () => save.promise);
-  await ui.element("start-monitoring").dispatch("click");
+  await ui.element("connect-codex").dispatch("click");
   ui.backend.monitoring.setup = "ready";
   await ui.call("refresh()");
+  assertAwaitingFirstStart(ui);
+  const starting = ui.element("start-monitoring").dispatch("click");
   await ui.call("refresh()");
   await ui.element("start-monitoring").dispatch("click");
   assert.equal(ui.element("start-monitoring").textContent, "Starting…");
@@ -782,6 +856,7 @@ test("repeated ready signals during Start cannot cause duplicate saves or enable
   assert.equal(ui.calls.filter(({ command }) => command === "set_intensity").length, 1);
   assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
   save.resolve();
+  await starting;
   await ui.flush();
   assert.equal(ui.calls.filter(({ command }) => command === "enable_monitoring").length, 1);
   assert.equal(ui.element("open-support").disabled, false);
@@ -793,12 +868,16 @@ test("Start rechecks the connection and storage after saving strength", async ()
     await ui.flush();
     const save = deferred();
     ui.handlers.set("set_intensity", () => save.promise);
-    await ui.element("start-monitoring").dispatch("click");
+    await ui.element("connect-codex").dispatch("click");
     ui.backend.monitoring.setup = "ready";
     await ui.call("refresh()");
+    assertAwaitingFirstStart(ui);
+    const starting = ui.element("start-monitoring").dispatch("click");
+    assert.equal(ui.calls.filter(({ command }) => command === "set_intensity").length, 1);
     Object.assign(ui.backend.monitoring, trouble);
     await ui.call("refresh()");
     save.resolve();
+    await starting;
     await ui.flush();
     Object.assign(ui.backend.monitoring, { setup: "ready", history: "ready" });
     await ui.call("refresh()");
@@ -813,9 +892,11 @@ test("a failed first Start needs a new click, not an automatic retry", async () 
     const ui = createUi({ monitoring: { setup: "review_required", configured: false, enabled: false } });
     await ui.flush();
     ui.handlers.set(command, () => { throw new Error("unavailable"); });
-    await ui.element("start-monitoring").dispatch("click");
+    await ui.element("connect-codex").dispatch("click");
     ui.backend.monitoring.setup = "ready";
     await ui.call("refresh()");
+    assertAwaitingFirstStart(ui);
+    await ui.element("start-monitoring").dispatch("click");
     await ui.flush();
     assert.equal(ui.element("connection-card").hidden, true);
     assert.equal(ui.element("intensity-save-status").textContent, "Couldn’t start");
@@ -836,9 +917,7 @@ test("neither a legacy Claude onboarding hint nor a Codex UI hint authorizes mon
       stored: { [key]: "complete" },
     });
     await ui.flush();
-    assert.equal(ui.element("monitoring-status").textContent, "Ready to monitor");
-    assert.equal(ui.element("start-monitoring").textContent, "Start monitoring");
-    assert.equal(ui.calls.some(({ command }) => command === "enable_monitoring"), false);
+    assertAwaitingFirstStart(ui);
     ui.element("intensity-slider").value = "72";
     ui.element("intensity-slider").dispatch("change");
     ui.runTimers();
@@ -891,6 +970,10 @@ test("missing Codex offers setup recovery with no Claude commands", async () => 
   assert.equal(ui.element("start-monitoring").textContent, "Retry setup");
   await ui.element("start-monitoring").dispatch("click");
   assert.equal(ui.element("monitoring-status").textContent, "Not started");
+  assert.equal(ui.element("connect-codex").textContent, "Connect Codex");
+  ui.backend.monitoring.setup = "ready";
+  await ui.call("refresh()");
+  assertAwaitingFirstStart(ui);
   assert.equal(ui.calls.some(({ command }) => command.includes("claude")), false);
 });
 

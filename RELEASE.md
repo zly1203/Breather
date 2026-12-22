@@ -102,7 +102,10 @@ Record an owner, date, and evidence link for every item.
 ### Product and privacy
 
 - [ ] The public license and commercial-use path match the intended beta users.
-- [ ] First install requires an explicit Start before activity is recorded.
+- [ ] On first install, click **Connect Codex**, review hooks and send a local
+      message. Confirm **Ready to start**, no recorded activity and no automatic
+      start after another message or reopening. Click **Start monitoring**
+      and confirm the next submission is counted once.
 - [ ] Pause, resume, repair, Hook removal, history deletion, and notification
       testing behave as described and do not remove unrelated settings.
 - [ ] Prompt, response, transcript, project path, raw ID, and secret absence is

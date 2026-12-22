@@ -261,10 +261,10 @@ Drop `Breather.app` into `/Applications`. On first launch the app:
 1. Writes `~/.breather/codex.sh`.
 2. Registers UserPromptSubmit, Stop, Interrupt, and SessionEnd in
    `$CODEX_HOME/hooks.json` (normally `~/.codex/hooks.json`), preserving other hooks.
-3. Shows **Finish Codex setup** until the user reviews hooks in Codex and sends
-   a message. Only a verified signal makes setup ready.
-4. Shows **Ready to monitor** and waits for the user to choose sensitivity
-   and click **Start monitoring** before recording activity.
+3. Offers **Connect Codex** to show the review instructions. Only a verified
+   signal makes setup ready. No pending Start is stored or queued.
+4. Shows **Ready to start** and restores the dashboard with the current
+   sensitivity. Only a separate click on **Start monitoring** starts recording.
 
 Returning Codex users retain their Start/Pause choice, but a new Breather
 process waits for a fresh connection signal. Switching from old Claude-only
