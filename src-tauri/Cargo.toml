@@ -1,11 +1,11 @@
 [package]
 name = "vibe-break"
-version = "0.1.0"
-description = "Your AI coding guardian"
-authors = ["you"]
-license = "MIT"
+version = "0.2.0"
+description = "Gentle break reminders for local Codex sessions on macOS"
+authors = ["zly1203"]
+license-file = "../LICENSE"
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.88"
 
 [lib]
 name = "app_lib"
@@ -15,7 +15,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.5.6", features = [] }
 
 [dependencies]
-serde_json = "1.0"
+serde_json = "1.0.157"
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 tauri = { version = "2.10.3", features = ["tray-icon"] }
@@ -25,8 +25,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 rand = "0.8"
+sha2 = "0.10"
 dirs = "6"
 tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mac-notification-sys = "0.6"

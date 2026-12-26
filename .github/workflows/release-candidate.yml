@@ -1,0 +1,279 @@
+name: Build macOS release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_version:
+        description: Version declared in package, Cargo, and Tauri config
+        required: true
+        default: 0.2.0
+        type: string
+      sign_and_notarize:
+        description: Require Developer ID signing, Apple notarization, and stapling
+        required: true
+        default: false
+        type: boolean
+      upload_signed_candidate:
+        description: Allow GitHub readers to download the verified signed candidate for 14 days
+        required: true
+        default: false
+        type: boolean
+
+run-name: macOS ${{ inputs.expected_version }} candidate (signed=${{ inputs.sign_and_notarize }})
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-release-candidate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Check publication intent before requesting release credentials
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject unprotected signing or unsigned uploads
+        env:
+          SIGN: ${{ inputs.sign_and_notarize }}
+          UPLOAD: ${{ inputs.upload_signed_candidate }}
+          PROTECTED: ${{ github.ref_protected }}
+        run: |
+          if [[ "$SIGN" == true && ( "$GITHUB_REF" != refs/heads/main || "$PROTECTED" != true ) ]]; then
+            echo "::error::Signing requires protected main."
+            exit 1
+          fi
+          if [[ "$UPLOAD" == true && "$SIGN" != true ]]; then
+            echo "::error::Unsigned candidates must stay on the build runner."
+            exit 1
+          fi
+
+  build:
+    name: Universal macOS candidate
+    needs: validate
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    # Match CI's supported Intel pool; both universal targets are built below.
+    runs-on: macos-15-intel
+    environment:
+      name: ${{ inputs.sign_and_notarize && 'macos-release' || 'macos-internal' }}
+    env:
+      BUILD_ID: gh${{ github.run_id }}.${{ github.run_attempt }}
+      PACKAGE_KIND: ${{ inputs.sign_and_notarize && 'signed' || 'internal-unsigned' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install pinned Rust toolchain and universal targets
+        run: |
+          rustup show active-toolchain
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Run release preflight
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          bash tools/ci/repository-policy.sh
+          actual_version="$(node -p "require('./package.json').version")"
+          if [[ ! "$EXPECTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$actual_version" != "$EXPECTED_VERSION" ]]; then
+            echo "Expected $EXPECTED_VERSION, repository declares $actual_version" >&2
+            exit 1
+          fi
+          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+          cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml --locked
+          npm test
+          npm audit --audit-level=high
+
+      - name: Require Apple release credentials
+        if: inputs.sign_and_notarize
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          missing=0
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "Missing required GitHub Actions secret: $name" >&2
+              missing=1
+            fi
+          done
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Import Developer ID certificate into an isolated keychain
+        if: inputs.sign_and_notarize
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          umask 077
+          certificate_path="$RUNNER_TEMP/breather-developer-id.p12"
+          keychain_path="$RUNNER_TEMP/breather-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 32)"
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$certificate_path"
+          chmod 600 "$certificate_path"
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 3600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security import "$certificate_path" \
+            -k "$keychain_path" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          rm -f -- "$certificate_path"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$keychain_password" \
+            "$keychain_path"
+          security list-keychains -d user -s "$keychain_path"
+
+      - name: Build unsigned universal test candidate
+        if: ${{ !inputs.sign_and_notarize }}
+        run: npm run tauri -- build --target universal-apple-darwin --bundles dmg
+
+      - name: Build, sign, and notarize universal candidate
+        if: inputs.sign_and_notarize
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: npm run tauri -- build --target universal-apple-darwin --bundles dmg
+
+      - name: Identify the single candidate
+        id: package
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          shopt -s nullglob
+          files=(src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          [[ "${#files[@]}" == 1 && -f "${files[0]}" && ! -L "${files[0]}" ]]
+          filename="Breather_${EXPECTED_VERSION}_universal_${PACKAGE_KIND}_${BUILD_ID}.dmg"
+          mkdir release-artifacts
+          cp "${files[0]}" "release-artifacts/$filename"
+          echo "filename=$filename" >> "$GITHUB_OUTPUT"
+
+      # A notarized app inside the disk image does not certify the outer DMG.
+      - name: Ensure the final disk image has its own signature and ticket
+        if: inputs.sign_and_notarize
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          DMG: release-artifacts/${{ steps.package.outputs.filename }}
+        run: |
+          if ! codesign --display "$DMG"; then
+            codesign --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$DMG"
+          fi
+          codesign --verify --strict "$DMG"
+          if ! xcrun stapler validate "$DMG"; then
+            xcrun notarytool submit "$DMG" --wait \
+              --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID"
+            xcrun stapler staple "$DMG"
+          fi
+
+      # Fixed runner-scoped paths also work when certificate import only
+      # partially completed. A cleanup error stops all uploads.
+      - name: Remove temporary signing material
+        if: ${{ always() && inputs.sign_and_notarize }}
+        run: |
+          rm -f -- "$RUNNER_TEMP/breather-developer-id.p12"
+          keychain_path="$RUNNER_TEMP/breather-signing.keychain-db"
+          if [[ -e "$keychain_path" ]]; then
+            security delete-keychain "$keychain_path"
+          fi
+
+      - name: Check the actual disk image, including the app inside it
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          DMG: release-artifacts/${{ steps.package.outputs.filename }}
+          SIGNED: ${{ inputs.sign_and_notarize }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          hdiutil verify "$DMG"
+          mount_point="$(mktemp -d "$RUNNER_TEMP/breather-mount.XXXXXX")"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_point" "$DMG"
+          trap 'hdiutil detach "$mount_point"' EXIT
+          app="$mount_point/Breather.app"
+          executable="$app/Contents/MacOS/vibe-break"
+          plist="$app/Contents/Info.plist"
+          [[ -d "$app" && ! -L "$app" ]]
+          for notice in LICENSE INDIVIDUAL-USE.md ui/fonts/OFL.txt; do
+            cmp "$notice" "$app/Contents/Resources/$notice"
+          done
+          archs="$(lipo -archs "$executable")"
+          [[ "$archs" == *arm64* && "$archs" == *x86_64* ]]
+          bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+          bundle_identifier="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")"
+          expected_identifier="$(node -p "require('./src-tauri/tauri.conf.json').identifier")"
+          [[ "$bundle_version" == "$EXPECTED_VERSION" ]]
+          [[ "$bundle_identifier" == "$expected_identifier" ]]
+          otool -l -arch arm64 "$executable" | grep -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX'
+          otool -l -arch x86_64 "$executable" | grep -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX'
+
+          if [[ "$SIGNED" != true ]]; then
+            exit 0
+          fi
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign_details="$(codesign --display --verbose=4 "$app" 2>&1)"
+          grep -q '^Authority=Developer ID Application:' <<< "$codesign_details"
+          grep -q "^TeamIdentifier=$APPLE_TEAM_ID$" <<< "$codesign_details"
+          grep -Eq 'flags=.*\(runtime\)' <<< "$codesign_details"
+          grep -q '^Timestamp=' <<< "$codesign_details"
+          codesign --verify --strict "$DMG"
+          dmg_details="$(codesign --display --verbose=4 "$DMG" 2>&1)"
+          grep -q '^Authority=Developer ID Application:' <<< "$dmg_details"
+          grep -q "^TeamIdentifier=$APPLE_TEAM_ID$" <<< "$dmg_details"
+          grep -q '^Timestamp=' <<< "$dmg_details"
+          spctl --assess --type execute --verbose=4 "$app"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
+          xcrun stapler validate "$app"
+          xcrun stapler validate "$DMG"
+
+      - name: Verify candidate checksum
+        working-directory: release-artifacts
+        env:
+          FILENAME: ${{ steps.package.outputs.filename }}
+        run: |
+          shasum -a 256 "$FILENAME" > SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+
+      - name: Attest build provenance
+        if: inputs.sign_and_notarize && inputs.upload_signed_candidate
+        uses: actions/attest@v4
+        with:
+          subject-path: release-artifacts/${{ steps.package.outputs.filename }}
+
+      - name: Upload signed candidate for repository readers
+        if: inputs.sign_and_notarize && inputs.upload_signed_candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: Breather-${{ inputs.expected_version }}-signed-${{ env.BUILD_ID }}
+          path: |
+            release-artifacts/${{ steps.package.outputs.filename }}
+            release-artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publication boundary
+        run: |
+          echo "Candidate built. This workflow never creates a tag or GitHub Release."
+          echo "Complete RELEASE.md and publish only after human sign-off."

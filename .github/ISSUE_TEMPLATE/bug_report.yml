@@ -1,0 +1,77 @@
+name: Bug report
+description: Report a Breather problem without sharing private work content
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Do not paste prompts, replies, transcripts, project paths, credentials, or configuration files. For security issues use the private contact in SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Breather version and build
+      description: Copy the full number from Help or diagnostics. Older builds may only show a version.
+      placeholder: 0.2.0+gh12900500123.1
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      description: From About This Mac, enter just the version number, not your serial number.
+      placeholder: "26.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: codex_surface
+    attributes:
+      label: Where did you use Codex?
+      options:
+        - Desktop local task
+        - Terminal (CLI)
+        - Other or unknown
+        - Not installed
+    validations:
+      required: true
+  - type: input
+    id: codex_version
+    attributes:
+      label: Codex version (if known)
+      description: Enter only the version number, not a terminal log or screenshot.
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: Mac type
+      options:
+        - Apple silicon
+        - Intel
+        - Unknown
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Describe what you saw and what you expected. Avoid private work content.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Breather
+        2. ...
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Optional troubleshooting summary
+      description: Use Help → Feedback → Copy summary only after review. Never paste full logs, crash reports, configuration files or private work content.
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I checked that this report contains no prompts, responses, transcripts, project paths, credentials, or personal files.
+          required: true

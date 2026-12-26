@@ -20,15 +20,20 @@ src-tauri/gen/
 .env
 .env.*
 !.env.example
+*.cer
+*.key
+*.p12
+*.pem
+*.provisionprofile
+
+# Local release candidates
+*.dmg
+release-artifacts/
 
 # Local state / backups
 *.bak
 *.bak.*
 *.tmp
 
-# Internal dev-only docs (not for public distribution)
-CHARACTER_IMAGE_FIX.md
+# Personal local design reference
 taste-skill.md
-
-# Dev preview pages (not used by the app bundle)
-ui/preview-*.html
