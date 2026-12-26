@@ -39,6 +39,7 @@ test("every desktop command used by the UI is registered", () => {
     "get_launch_at_login",
     "set_launch_at_login",
     "test_notification",
+    "open_feedback_page",
     "clear_activity",
     "choose_diagnostics_destination",
     "get_diagnostics_snapshot",
@@ -63,7 +64,9 @@ test("Start persists reminder strength before enabling monitoring", () => {
 
 test("diagnostics require a privacy preview and an explicit destination", () => {
   const exportHandler = app.slice(app.indexOf("exportDiagnosticsButton.addEventListener"));
-  const previewIndex = exportHandler.indexOf('invoke("get_diagnostics_snapshot"');
+  const reader = app.slice(app.indexOf("async function readSafeDiagnostics"), app.indexOf("function makeFeedbackSummary"));
+  assert.match(reader, /invoke\("get_diagnostics_snapshot"\)/);
+  const previewIndex = exportHandler.indexOf("await readSafeDiagnostics()");
   const destinationIndex = exportHandler.indexOf('invoke("choose_diagnostics_destination"');
   const exportIndex = exportHandler.indexOf('invoke("export_diagnostics"');
   assert.ok(previewIndex >= 0 && destinationIndex > previewIndex && exportIndex > destinationIndex);
@@ -76,7 +79,7 @@ test("diagnostics require a privacy preview and an explicit destination", () => 
     "contains_raw_application_logs",
     "uploaded_automatically",
   ]) {
-    assert.match(exportHandler, new RegExp(`${field}\\s*===\\s*false`));
+    assert.match(reader, new RegExp(`${field}\\s*===\\s*false`));
   }
 });
 
@@ -1101,21 +1104,103 @@ test("protected settings guide the user to Help instead of changing Codex hooks"
   assert.equal(ui.element("repair-setup").disabled, false);
 });
 
-test("Help copies only the public issue URL and falls back to selectable text", async () => {
+test("Help only opens a fixed page by request, even without diagnostics or clipboard access", async () => {
   const ui = createUi({ monitoring: { app_version: "0.2.0+gh12900500123.1" } });
   await ui.flush();
   ui.element("open-support").dispatch("click");
   await ui.flush();
   assert.equal(ui.element("support-version").textContent, "v0.2.0+gh12900500123.1");
+  await ui.element("open-feedback").dispatch("click");
+  assert.equal(ui.element("copy-summary").disabled, true);
   const count = ui.calls.length;
+  assert.ok(!ui.calls.some(c => c.command === "open_feedback_page"));
+  ui.handlers.set("open_feedback_page", () => true);
+  await ui.element("open-feedback-page").dispatch("click");
+  assert.match(ui.element("copy-status").textContent, /Paste only/);
+  assert.match(html, /GitHub issues are public/);
+  ui.handlers.set("open_feedback_page", () => { throw Error("private"); });
+  await ui.element("open-feedback-page").dispatch("click");
+  assert.match(ui.element("copy-status").textContent, /github\.com\/zly1203\/Breather\/issues/);
+  assert.equal(ui.calls.length, count + 2);
+  assert.ok(ui.calls.slice(count).every(c => c.command === "open_feedback_page" && c.args === undefined));
+});
+
+function feedbackSnapshot() {
+  return {
+    application: { app_version: "0.2.0+gh12900500123.1", architecture: "aarch64" },
+    current_run: { previous_run_unclean_detected: false },
+    events: [],
+    privacy: {
+      contains_prompt_content: false,
+      contains_file_or_project_paths: false,
+      contains_claude_session_identifiers: false,
+      contains_codex_session_identifiers: false,
+      contains_raw_application_logs: false,
+      uploaded_automatically: false,
+    },
+  };
+}
+
+test("Feedback only copies a reviewed build, architecture and unique approved issue codes", async () => {
+  const ui = createUi();
+  const snapshot = feedbackSnapshot();
+  snapshot.current_run.previous_run_unclean_detected = true;
+  const event = { app_version: snapshot.application.app_version, error_code: "hook_setup_failed", timestamp_utc_minute: "private" };
+  snapshot.events.push(event, event, { ...event, error_code: "/private/path" },
+    { ...event, app_version: "0.1.0", error_code: "process_panicked" });
+  ui.handlers.set("get_diagnostics_snapshot", () => snapshot);
   ui.call("window.navigator = { clipboard: { writeText: async text => { window.copied = text; } } }");
-  await ui.element("copy-feedback-link").dispatch("click");
-  assert.equal(ui.call("window.copied"), "https://github.com/zly1203/Breather/issues");
-  assert.match(ui.element("support-feedback").textContent, /Link copied.*public/);
+  await ui.flush();
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  assert.ok(!ui.calls.some(call => call.command === "get_diagnostics_snapshot"));
+  const count = ui.calls.length;
+  await ui.element("open-feedback").dispatch("click");
+  assert.equal(ui.call("window.copied"), undefined);
+  assert.match(ui.element("feedback-note").textContent, /didn’t close normally/);
+  const expected = "Breather 0.2.0+gh12900500123.1 · aarch64\nprevious_run_did_not_exit_cleanly\nhook_setup_failed";
+  assert.equal(ui.element("feedback-summary").textContent, expected);
+  await ui.element("copy-summary").dispatch("click");
+  assert.equal(ui.call("window.copied"), expected);
   ui.call("window.navigator = {}");
-  await ui.element("copy-feedback-link").dispatch("click");
-  assert.match(ui.element("support-feedback").textContent, /github\.com\/zly1203\/Breather\/issues/);
-  assert.equal(ui.calls.length, count);
+  await ui.element("copy-summary").dispatch("click");
+  assert.match(ui.element("copy-status").textContent, /Select and copy/);
+  assert.deepEqual(ui.calls.slice(count).map(call => call.command), ["get_diagnostics_snapshot"]);
+  ui.key("Escape");
+  assert.equal(ui.element("support-view").hidden, false);
+  assert.equal(ui.element("feedback-summary").textContent, "");
+  snapshot.current_run.previous_run_unclean_detected = false;
+  snapshot.events = [{ ...event, error_code: "previous_run_did_not_exit_cleanly" }];
+  await ui.element("open-feedback").dispatch("click");
+  assert.doesNotMatch(ui.element("feedback-note").textContent, /close normally/);
+  assert.equal(ui.element("feedback-summary").textContent, "Breather 0.2.0+gh12900500123.1 · aarch64");
+});
+
+test("Feedback discards stale previews and refuses unexpected fields or an unsafe privacy contract", async () => {
+  const ui = createUi();
+  await ui.flush();
+  ui.element("open-support").dispatch("click");
+  await ui.flush();
+  const pending = deferred();
+  ui.handlers.set("get_diagnostics_snapshot", () => pending.promise);
+  const loading = ui.element("open-feedback").dispatch("click");
+  ui.element("close-feedback").dispatch("click");
+  pending.resolve(feedbackSnapshot());
+  await loading;
+  assert.equal(ui.element("feedback-summary").textContent, "");
+  for (const mutate of [
+    s => { s.privacy.uploaded_automatically = true; },
+    s => { s.application.architecture = "aarch64 /private/path"; },
+    s => { s.application.app_version = "0.2.0+private"; },
+  ]) {
+    const snapshot = feedbackSnapshot();
+    mutate(snapshot);
+    ui.handlers.set("get_diagnostics_snapshot", () => snapshot);
+    await ui.element("open-feedback").dispatch("click");
+    assert.match(ui.element("feedback-summary").textContent, /unavailable/);
+    assert.equal(ui.element("copy-summary").disabled, true);
+    ui.element("close-feedback").dispatch("click");
+  }
 });
 
 test("test notification waits for acceptance and handles a later refusal without leaking the error", async () => {

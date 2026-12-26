@@ -66,8 +66,8 @@ body:
   - type: textarea
     id: diagnostics
     attributes:
-      label: Safe diagnostics
-      description: Attach or paste only the report produced by Export diagnostics. Review it first.
+      label: Optional troubleshooting summary
+      description: Use Help → Feedback → Copy summary only after review. Never paste full logs, crash reports, configuration files or private work content.
   - type: checkboxes
     id: privacy
     attributes:

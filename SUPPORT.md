@@ -58,16 +58,29 @@ responses, transcripts, project paths, credentials, raw identifiers, provider
 settings, or work history. If any private content appears, do not share it and
 report that as a security issue.
 
-For a normal bug, use **Help → Copy feedback link** and paste it into
-your browser. The link opens [public GitHub Issues](https://github.com/zly1203/Breather/issues);
-it contains no report. For sensitive problems, use [private reporting](SECURITY.md).
+For a normal bug, choose **Help → Feedback**. Review the optional summary,
+then **Copy summary** if useful. **Open GitHub** opens
+[public GitHub Issues](https://github.com/zly1203/Breather/issues/new)
+without sending your report. Paste only what you want to make public.
+An abnormal exit can also mean a forced quit, not necessarily a crash.
+For security problems, use [private reporting](SECURITY.md).
 In a normal bug report include:
 
 - Breather version including the build suffix from Help;
 - macOS version family and Intel or Apple silicon;
 - what you expected and what happened;
 - safe steps to reproduce;
-- the reviewed diagnostics report, if useful.
+- the reviewed summary, if useful.
+
+## Updates
+
+Right-click the Breather menu bar icon and choose **Check for Updates…**.
+This asks GitHub for the latest stable release. The comparison happens on your Mac.
+If a test build has the same version number but a different build ID, Breather
+will offer to show the public release without claiming it is newer.
+If offered, **Open GitHub** takes you to that release in your browser.
+The app never downloads or installs an update itself. The older 0.1 release
+does not support Codex. If GitHub is unavailable, try later; reminders still work.
 
 ## Repair and removal
 

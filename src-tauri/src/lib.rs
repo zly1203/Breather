@@ -10,6 +10,8 @@ mod messages;
 mod rules;
 mod server;
 mod state;
+#[cfg(target_os = "macos")]
+mod updates;
 
 use diagnostics::{DiagnosticCommandError, DiagnosticEvent, DiagnosticExport, Diagnostics};
 use std::path::Path;
@@ -611,6 +613,7 @@ pub fn run() {
             controls::get_launch_at_login,
             controls::set_launch_at_login,
             controls::test_notification,
+            controls::open_feedback_page,
             controls::clear_activity,
             controls::choose_diagnostics_destination,
             get_diagnostics_snapshot,
@@ -770,15 +773,24 @@ pub fn run() {
                 });
             }
 
-            // Right-click menu: just Quit.
             let quit = MenuItem::with_id(app, "quit", "Quit Breather", true, None::<&str>)?;
+            #[cfg(target_os = "macos")]
+            let check = MenuItem::with_id(app, "updates", updates::MENU_TITLE, true, None::<&str>)?;
+            #[cfg(target_os = "macos")]
+            let menu = Menu::with_items(app, &[&check, &quit])?;
+            #[cfg(not(target_os = "macos"))]
             let menu = Menu::with_items(app, &[&quit])?;
 
             let tray = app.tray_by_id("main").expect("tray icon not found");
             tray.set_menu(Some(menu))?;
             tray.set_show_menu_on_left_click(false)?;
 
-            tray.on_menu_event(|app, event| {
+            tray.on_menu_event(move |app, event| {
+                #[cfg(target_os = "macos")]
+                if event.id() == check.id() {
+                    updates::check(check.clone());
+                    return;
+                }
                 if event.id.as_ref() == "quit" {
                     let mut should_exit = true;
                     if let Some(mgr) = app.try_state::<Arc<StateManager>>() {

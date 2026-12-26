@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Breather</title>
-  <link rel="stylesheet" href="style.css?v=22">
+  <link rel="stylesheet" href="style.css?v=23">
 </head>
 <body>
   <div class="container">
@@ -97,8 +97,7 @@
           <h1 id="support-title">Help &amp; Diagnostics</h1>
           <p id="support-version">Breather</p>
         </div>
-        <button type="button" class="back-button" id="copy-feedback-link"
-          title="Copy the public GitHub Issues link">Copy feedback link</button>
+        <button type="button" class="back-button" id="open-feedback">Feedback</button>
       </div>
 
       <div class="support-status-card">
@@ -133,8 +132,26 @@
       <p class="support-feedback" id="support-feedback" role="status" aria-live="polite"></p>
     </section>
 
+    <section class="support-view feedback-view" id="feedback-view" aria-labelledby="feedback-title" hidden>
+      <div class="support-header">
+        <button type="button" class="back-button" id="close-feedback" aria-label="Back to Help">Back</button>
+        <h1 id="feedback-title">Feedback</h1>
+      </div>
+      <p>Review the summary, then open GitHub to report a problem. GitHub issues are public. Leave out private details.</p>
+      <div class="support-status-card">
+        <h2>Optional details to share</h2>
+        <p id="feedback-summary"></p>
+      </div>
+      <p id="feedback-note" aria-live="polite"></p>
+      <div class="support-actions">
+        <button type="button" id="copy-summary" disabled>Copy summary</button>
+        <button type="button" id="open-feedback-page">Open GitHub</button>
+      </div>
+      <p class="support-feedback" id="copy-status" role="status" aria-live="polite"></p>
+    </section>
+
   </div>
   <script src="blob.js?v=12"></script>
-  <script src="app.js?v=23"></script>
+  <script src="app.js?v=24"></script>
 </body>
 </html>

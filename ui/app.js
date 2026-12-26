@@ -18,7 +18,14 @@ const dashboardView = document.getElementById("dashboard-view");
 const supportView = document.getElementById("support-view");
 const openSupportButton = document.getElementById("open-support");
 const closeSupportButton = document.getElementById("close-support");
-const copyFeedbackLinkButton = document.getElementById("copy-feedback-link");
+const feedbackView = document.getElementById("feedback-view");
+const openFeedbackButton = document.getElementById("open-feedback");
+const closeFeedbackButton = document.getElementById("close-feedback");
+const openFeedbackPageButton = document.getElementById("open-feedback-page");
+const copySummaryButton = document.getElementById("copy-summary");
+const feedbackSummary = document.getElementById("feedback-summary");
+const feedbackNote = document.getElementById("feedback-note");
+const copyStatus = document.getElementById("copy-status");
 const supportVersion = document.getElementById("support-version");
 const supportMonitoring = document.getElementById("support-monitoring");
 const supportCodex = document.getElementById("support-codex");
@@ -67,6 +74,7 @@ let destructiveResetTimer = null;
 let refreshPromise = null;
 let refreshRequested = false;
 let supportRefreshRevision = 0;
+let feedbackRevision = 0;
 // This only controls the guide. Connecting never queues a monitoring request.
 let connectionGuideVisible = false;
 let startInProgress = false;
@@ -496,6 +504,8 @@ function showSupport(show) {
   supportVisible = show;
   dashboardView.hidden = show;
   supportView.hidden = !show;
+  feedbackView.hidden = true;
+  feedbackRevision += 1;
   openSupportButton.hidden = show;
   if (show) {
     setSupportFeedback(pauseNeedsPersistence ? PAUSE_RESTART_WARNING : "", pauseNeedsPersistence ? "error" : "neutral");
@@ -560,13 +570,98 @@ function armDestructiveButton(button, confirmationText) {
 openSupportButton.addEventListener("click", () => showSupport(true));
 closeSupportButton.addEventListener("click", () => showSupport(false));
 
-copyFeedbackLinkButton.addEventListener("click", async () => {
+async function readSafeDiagnostics() {
+  const preview = await invoke("get_diagnostics_snapshot");
+  const privacy = preview?.privacy || {};
+  const isSafe =
+    privacy.contains_prompt_content === false &&
+    privacy.contains_file_or_project_paths === false &&
+    privacy.contains_claude_session_identifiers === false &&
+    privacy.contains_codex_session_identifiers === false &&
+    privacy.contains_raw_application_logs === false &&
+    privacy.uploaded_automatically === false;
+  if (!isSafe) throw new Error("unsafe diagnostic contract");
+  return preview;
+}
+
+// Never copy a raw snapshot, even after the export privacy check: the full
+// report includes timestamps and events from earlier builds.
+function makeFeedbackSummary(snapshot) {
+  const { app_version: version, architecture } = snapshot.application;
+  const unclean = snapshot.current_run.previous_run_unclean_detected;
+  if (typeof version !== "string" || version.length > 32 ||
+      !/^\d+\.\d+\.\d+(?:\+(?:gh\d+\.\d+|local\d+|preview))?$/.test(version) ||
+      !["aarch64", "x86_64"].includes(architecture) ||
+      typeof unclean !== "boolean" || !Array.isArray(snapshot.events)) {
+    throw new Error("unsupported diagnostics");
+  }
+  const codes = new Set();
+  if (unclean) codes.add("previous_run_did_not_exit_cleanly");
+  const allowed = ["process_panicked", "state_persistence_unavailable",
+    "hook_setup_failed", "notification_submission_failed"];
+  for (const event of snapshot.events) {
+    if (event?.app_version === version && allowed.includes(event.error_code)) {
+      codes.add(event.error_code);
+    }
+  }
+  return [`Breather ${version} · ${architecture}`, ...codes].join("\n");
+}
+
+openFeedbackButton.addEventListener("click", async () => {
+  const revision = ++feedbackRevision;
+  resetDestructiveButtons();
+  supportView.hidden = true;
+  feedbackView.hidden = false;
+  feedbackSummary.textContent = "Preparing summary…";
+  feedbackNote.textContent = "Nothing is sent automatically.";
+  copyStatus.textContent = "";
+  copySummaryButton.disabled = true;
+  closeFeedbackButton.focus();
   try {
-    await window.navigator.clipboard.writeText(FEEDBACK_URL);
-    setSupportFeedback("Link copied. GitHub issues are public. Leave out private details.", "ok");
+    const snapshot = await readSafeDiagnostics();
+    if (revision !== feedbackRevision) return;
+    feedbackSummary.textContent = makeFeedbackSummary(snapshot);
+    if (snapshot.current_run.previous_run_unclean_detected) {
+      feedbackNote.textContent = "Breather didn’t close normally last time. Nothing was sent.";
+    }
+    copySummaryButton.disabled = false;
   } catch {
-    // Some webviews have no clipboard API. Keep the link selectable there.
-    setSupportFeedback(`Public feedback: ${FEEDBACK_URL}`);
+    if (revision === feedbackRevision) feedbackSummary.textContent = "Summary unavailable. You can still report a problem.";
+  }
+});
+
+function closeFeedback() {
+  feedbackRevision += 1;
+  feedbackView.hidden = true;
+  supportView.hidden = false;
+  feedbackSummary.textContent = "";
+  feedbackNote.textContent = "";
+  copyStatus.textContent = "";
+  copySummaryButton.disabled = true;
+  openFeedbackButton.focus();
+}
+closeFeedbackButton.addEventListener("click", closeFeedback);
+
+openFeedbackPageButton.addEventListener("click", async () => {
+  if (feedbackView.hidden || openFeedbackPageButton.disabled) return;
+  const revision = feedbackRevision;
+  openFeedbackPageButton.disabled = true;
+  try {
+    const opened = await invoke("open_feedback_page").catch(() => false);
+    if (revision === feedbackRevision) copyStatus.textContent = opened ? "Paste only what you want to share." : FEEDBACK_URL;
+  } finally {
+    openFeedbackPageButton.disabled = false;
+  }
+});
+
+copySummaryButton.addEventListener("click", async () => {
+  if (copySummaryButton.disabled || feedbackView.hidden) return;
+  const revision = feedbackRevision;
+  try {
+    await window.navigator.clipboard.writeText(feedbackSummary.textContent);
+    if (revision === feedbackRevision) copyStatus.textContent = "Summary copied. Nothing was sent.";
+  } catch {
+    if (revision === feedbackRevision) copyStatus.textContent = "Select and copy the summary above.";
   }
 });
 
@@ -642,16 +737,7 @@ exportDiagnosticsButton.addEventListener("click", async () => {
     exportDiagnosticsButton.disabled = true;
     setSupportFeedback("Preparing a privacy-safe preview…");
     try {
-      const preview = await invoke("get_diagnostics_snapshot");
-      const privacy = preview?.privacy || {};
-      const isSafe =
-        privacy.contains_prompt_content === false &&
-        privacy.contains_file_or_project_paths === false &&
-        privacy.contains_claude_session_identifiers === false &&
-        privacy.contains_codex_session_identifiers === false &&
-        privacy.contains_raw_application_logs === false &&
-        privacy.uploaded_automatically === false;
-      if (!isSafe) throw new Error("unsafe diagnostic contract");
+      const preview = await readSafeDiagnostics();
       diagnosticsPreview = preview;
       exportDiagnosticsButton.textContent = "Choose save location";
       setSupportFeedback(
@@ -731,7 +817,8 @@ clearHistoryButton.addEventListener("click", async () => {
 
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
-  if (supportVisible) showSupport(false);
+  if (supportVisible && !feedbackView.hidden) closeFeedback();
+  else if (supportVisible) showSupport(false);
   else if (connectionGuideVisible) closeConnectionGuide();
 });
 

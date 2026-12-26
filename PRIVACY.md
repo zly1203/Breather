@@ -1,6 +1,6 @@
 # Breather privacy notice
 
-Effective for the 0.2.0 development candidate. Last updated: 2026-12-22.
+Effective for the 0.2.0 development candidate. Last updated: 2026-12-24.
 
 Breather is designed to work locally on your Mac. It does not require an
 account and the application does not include remote analytics, advertising,
@@ -45,9 +45,13 @@ private. Recovery copies of replaced scripts or damaged Breather state
 may remain under `~/.breather`. Neither disconnecting nor deleting the
 active history removes these backups or a report you previously exported.
 
-Breather makes no remote telemetry requests. Following a documentation,
-support, or update link opens that page in your browser; the destination then
-receives the information browsers normally send to websites.
+Breather makes no remote telemetry requests. Only when you choose **Check
+for Updates…** does the app request public release metadata from GitHub.
+GitHub receives ordinary connection information including your IP address and
+a fixed Breather user agent, not your installed version, activity or diagnostics.
+Version comparison is local. There are no background checks or automatic installs.
+Opening a release or feedback page in your browser is a separate choice;
+the destination receives the information browsers normally send to websites.
 
 ## Diagnostics and support
 
@@ -63,6 +67,14 @@ The export excludes prompts, responses, transcripts, project paths, raw
 session identifiers, credentials, provider settings, and work-history contents.
 Breather shows a privacy summary before export. You can inspect the saved
 report before choosing whether to share it. It is never uploaded automatically.
+
+**Help → Feedback** previews a shorter, optional summary: build, CPU
+architecture, an abnormal-exit flag if present, and distinct allowlisted
+error codes for that build. It excludes activity and event timestamps.
+Local build numbers can contain the time the app was built. **Copy summary** puts
+it on your system clipboard. **Open GitHub** opens a fixed public issue
+page without filling in or submitting any data. If you paste a summary into
+a public issue and submit, others can read it.
 
 If you attach a report or description to GitHub, that information is processed
 under GitHub's privacy terms and the visibility of the place where you post it.

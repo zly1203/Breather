@@ -137,7 +137,9 @@ with a short-lived proof; the private installation secret is never sent to the
 HTTP listener.
 
 There is no account, advertising, remote analytics, crash upload, or session
-replay in the 0.2.0 candidate. Read the full [privacy notice](PRIVACY.md).
+replay in the 0.2.0 candidate. To check GitHub for updates, right-click the
+menu bar icon and choose **Check for Updates…**. There is no background
+update check. Read the full [privacy notice](PRIVACY.md).
 
 ---
 
@@ -155,6 +157,7 @@ question? [Open an issue](https://github.com/zly1203/Breather/issues).
 - [Support](./SUPPORT.md): troubleshooting, repair, and safe removal
 - [Security](./SECURITY.md): private vulnerability reporting
 - [Release guide](./RELEASE.md): maintainer gates and rollback
+- [Maintainer dashboard](./tools/pulse/README.md): downloads, feedback and checks
 - [Changelog](./CHANGELOG.md): user-visible changes by version
 
 ## License

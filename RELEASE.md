@@ -6,6 +6,9 @@ GitHub Release, or modifies an Apple account.
 
 ## One-time maintainer setup
 
+See the [read-only release dashboard](tools/pulse/README.md) for notification
+setup and the separate website launch steps. No user database is required.
+
 1. Join the Apple Developer Program and create a **Developer ID Application**
    certificate for distribution outside the Mac App Store.
 2. Export the certificate and private key as a password-protected `.p12`, then
@@ -159,10 +162,22 @@ Record an owner, date, and evidence link for every item.
 - [ ] App version, Help build ID, filenames, changelog, and proposed tag match.
 - [ ] No unexpected outbound request occurs during install, normal use, pause,
       diagnostics export, or uninstall.
+- [ ] Right-click → Check for Updates works with a public release and while
+      offline. Check that the current, older 0.1, missing asset and malformed
+      responses never offer a downgrade or an untrusted URL. A newer
+      version requires confirmation before opening its GitHub page.
+- [ ] Verify Help → Feedback on a real Mac: copy the displayed summary,
+      open the blank form, and check that neither the URL nor the form
+      contains any diagnostics. Verify the public template after merge.
 - [ ] Previous compatible signed DMG and checksum are retained where available;
       the first Codex release has a withdrawal plan.
 
 ## Beta and publication
+
+Use the [private beta guide and FAQ](docs/beta-guide.md) for invitations.
+Keep the [release notes and launch post](docs/release-notes-0.2.0.md)
+as drafts until their distribution gates pass. Check that a different
+public build with the same version can be distinguished from the test build.
 
 For a closed beta, use a signed and notarized build from a trusted Mac or
 restricted private build system, verify the same gates, and share it only via
@@ -177,11 +192,16 @@ binary: repeat the distribution checks for the exact DMG being released.
 
 1. Create an annotated `vX.Y.Z` tag on the reviewed commit.
 2. Create a draft GitHub Release and upload only the signed DMG and checksum.
+   Keep the names `Breather_X.Y.Z_universal_signed_ghRUN.ATTEMPT.dmg` and
+   `SHA256SUMS.txt` unchanged. The in-app check looks for this exact pair.
 3. Download the draft asset and repeat checksum and Gatekeeper verification.
 4. Add concise release notes, known limitations, privacy changes, and upgrade
    notes, then publish manually.
 5. Verify the published asset from a signed-out browser before enabling the
    website download link or updating the README and `STATUS.md`.
+6. Confirm GitHub marks the intended stable release as latest. Recheck the
+   exact DMG URL on the website, download count on the dashboard, native
+   update action and support route. Never point the site to 0.1 as fallback.
 
 Review reports by build, macOS, CPU and Codex version. Collect only voluntary,
 reviewed diagnostics. Keep sensitive reports out of the public issue tracker.

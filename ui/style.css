@@ -531,8 +531,39 @@ footer {
   cursor: pointer;
 }
 
-#copy-feedback-link {
+#open-feedback {
   margin-left: auto;
+}
+
+.feedback-view {
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.feedback-view h1,
+.feedback-view h2 {
+  color: var(--text-1);
+}
+
+.feedback-view h2 {
+  margin: 5px 0;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+#feedback-summary {
+  margin-bottom: 5px;
+  line-height: 15px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.feedback-view .support-feedback {
+  min-height: 28px;
 }
 
 .support-status-card {

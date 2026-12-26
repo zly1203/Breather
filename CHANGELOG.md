@@ -17,8 +17,10 @@ not development snapshots.
   Claude, inspect its settings, or install its hooks. Legacy code is retained.
 - Explicit first-use Start and automatic resume on later launches.
 - Visible monitoring and Codex setup status with safe retry.
-- A copyable feedback link and build number in Help, plus local diagnostics
-  for connection confirmation and failed notification submissions.
+- Help → Feedback previews an optional short diagnostic summary and opens
+  a blank public GitHub report without uploading anything.
+- Right-click the menu bar icon to check for updates manually. No automatic
+  downloads, installs or background network requests.
 - Recovery safeguards against automatically changing Codex hooks when the
   saved connection choice cannot be trusted.
 - Free individual use, including personal professional work, under the

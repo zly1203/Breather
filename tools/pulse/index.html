@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://api.github.com; script-src 'self' file:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>发布看板 · Breather</title>
+<style>
+  *{box-sizing:border-box}
+  [hidden]{display:none!important}
+  body{margin:0;background:#f7f8f4;color:#284237;font:16px/1.6 system-ui,sans-serif}
+  main{max-width:830px;width:89%;margin:6vh auto}
+  h1,h2,p,dl,dd{margin:0}
+  h1{font-size:clamp(32px,6vw,48px);letter-spacing:-.04em;line-height:1.25;overflow-wrap:anywhere}
+  h2{font-size:19px;font-weight:600}
+  a{color:#385f45;text-underline-offset:4px;text-decoration-color:#a8bfa7}
+  button,input{background:transparent;border:1px solid #bac9be;border-radius:24px;font:inherit;color:inherit;padding:8px 16px;max-width:100%}
+  button{cursor:pointer}
+  #refresh{color:white;background:#3b614a;border-color:#3b614a;padding-inline:22px}
+  button:disabled{opacity:.65}
+  summary{cursor:pointer}
+  .row,header,form,nav{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+  header,.row{justify-content:space-between}
+  nav{gap:12px 24px}
+  form{margin-top:12px}
+  #stamp,small,p,summary,dt{font-size:14px;color:#53675a}
+  #stamp{margin:10px 0 26px}
+  section,footer{margin-top:26px;padding-top:24px;border-top:1px solid #d5dfd5}
+  dl{background:#264838;border-radius:24px;padding:28px;color:#fffaf2;display:flex;align-items:center;gap:20px;justify-content:space-between;flex-wrap:wrap}
+  dt,dl small{color:#d4e6d5}
+  dd{font-weight:500;font-size:clamp(24px,4vw,34px);overflow-wrap:anywhere}
+  #version{color:#ffd6a0}
+  dl a{color:white}
+  #history .row{padding:10px 0;border-bottom:1px solid #d5dfd5}
+  #history{margin:8px 0 16px}
+  .signal{padding:12px 0;align-items:baseline}
+  .signal p{margin-top:2px;max-width:46ch}
+  .error{color:#974838}
+  footer{font-size:14px}
+  footer p{margin:14px 0}
+  @media(max-width:530px){dl{align-items:flex-start;flex-direction:column;gap:16px;padding:22px}.row{gap:8px}main{margin:30px auto}}
+</style>
+<main>
+  <header>
+    <div><small>个人工作台　/　发布与反馈</small><h1 id="name">Breather</h1></div>
+    <button id="refresh" type="button">刷新</button>
+  </header>
+  <p id="stamp" role="status">准备获取 GitHub 公开数据</p>
+  <dl>
+    <div><dt id="product">Codex 版</dt><dd id="version">—</dd></div>
+    <div><dt id="countLabel">Codex 版下载次数</dt><dd id="count">—</dd></div>
+    <div><dt>待处理的公开反馈</dt><dd id="issues">—</dd></div>
+  </dl>
+  <section>
+    <div class="row"><h2>公开安装包</h2><a id="releases">查看发布记录</a></div>
+    <div id="history"></div>
+    <p id="scope"></p>
+  </section>
+  <section>
+    <div class="row signal"><div><h2 id="ci">最近一次自动检查</h2><p id="check"></p></div><a id="runs">查看检查记录</a></div>
+    <div class="row signal"><div><h2>用户反馈</h2><p>只显示公开问题数，不含代码合并请求或未提交的本地故障。</p></div><a id="inbox">处理反馈</a></div>
+    <div class="row signal" id="website"><div><h2>官网访问</h2><p>私密预览暂不统计。启用后，在 Cloudflare 查看访问量。</p></div><a href="https://dash.cloudflare.com/?to=/:account/web-analytics">网站统计</a></div>
+  </section>
+  <footer>
+    <nav><a id="watch">订阅仓库通知</a><a href="https://github.com/settings/notifications">邮件设置</a><a id="private">安全反馈</a></nav>
+    <p>打开和刷新时读取公开数据，不在后台运行。想收到新反馈，请在仓库选择 Watch → Custom → Issues，并在邮件设置中启用通知。</p>
+    <details><summary>切换到其他公开项目</summary>
+      <form><input id="repo" aria-label="GitHub 账号和仓库" required maxlength="140" placeholder="账号/仓库" spellcheck="false"><button>查看项目</button></form>
+      <p id="hint">仅支持 GitHub 公开项目，不要填写密钥。其他项目默认统计常见安装包。</p>
+    </details>
+  </footer>
+</main>
+<script src="pulse.js"></script>
+</html>

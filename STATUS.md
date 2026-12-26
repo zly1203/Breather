@@ -1,10 +1,39 @@
 # Development status
 
-- Snapshot: 2026-12-22
+- Snapshot: 2026-12-24
 - Release state: 0.2.0 development candidate; public-release acceptance incomplete
 - Declared package, Cargo, lockfile, and Tauri versions: 0.2.0
 
-## Current checkpoint · 2026-12-22
+## Local release preparation
+
+- A manual check distinguishes a same-version public build from a local
+  candidate. Build IDs are not used to decide which version is newer.
+- Added [private beta instructions and FAQ](docs/beta-guide.md) and
+  [draft release copy](docs/release-notes-0.2.0.md). No public installer
+  or external invite is issued by these changes.
+- Local checks: 190 Rust library tests excluding the legacy hook installer,
+  5 JSON regressions and 95 Codex/UI/dashboard Node tests passed. Formatting
+  and strict Clippy passed. The 0.2.0 signed distribution and human gates
+  in RELEASE.md are still pending.
+
+## Maintainer tools · 2026-12-24
+
+- Local, pre-release changes: [Pulse](tools/pulse/README.md) reads public GitHub
+  installer counts, open issues and latest CI on demand; 0.1 is separate.
+  It is not a hosted service, an alert subscription or a measure of users.
+- Help → Feedback previews a copyable summary; users choose whether to
+  submit on GitHub. No remote error service. Right-click → Check for Updates
+  contacts GitHub only when requested. No automatic installation.
+- Website analytics is disabled pending a public hostname and Cloudflare
+  Web Analytics configuration. Developer enrollment, release signing, native
+  acceptance, beta and release remain separate gates. See RELEASE.md.
+- Local verification: 189 Rust library tests (legacy hook installer filtered),
+  95 Node tests (UI, Codex hook fixture and dashboard), rustfmt, strict Clippy
+  and repository policy passed. No live provider session, installation, hosted
+  CI for these edits or signed-package test is implied by these results.
+  Public data showed 0.1 only at this check; recheck it before publishing.
+
+## Prior checkpoint · 2026-12-22
 
 - Onboarding verifies a matching local submission and completed reply.
   Interrupted, isolated or mismatched signals are insufficient. A fresh

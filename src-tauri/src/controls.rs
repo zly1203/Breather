@@ -6,6 +6,24 @@ use tauri::{AppHandle, Emitter};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
+// Open only this fixed page. No issue parameters or diagnostics cross this boundary.
+#[tauri::command]
+pub async fn open_feedback_page() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            std::process::Command::new("/usr/bin/open")
+                .arg("https://github.com/zly1203/Breather/issues/new")
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .await
+        .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 const PERSISTENCE_UNAVAILABLE: &str =
     "History saving is unavailable. Restart Breather after repairing its local data file.";
 const WRITE_PENDING: &str =

@@ -107,15 +107,24 @@
             tell("仅清空本页模拟数据；重新选择场景即可恢复。");
             notify();
             return;
+          case "open_feedback_page":
+            tell("仅模拟反馈入口，不会打开 GitHub 或发送报告。");
+            return false;
           case "get_diagnostics_snapshot":
-            return { event_count: 12, privacy: {
-              contains_prompt_content: false,
-              contains_file_or_project_paths: false,
-              contains_claude_session_identifiers: false,
-              contains_codex_session_identifiers: false,
-              contains_raw_application_logs: false,
-              uploaded_automatically: false,
-            } };
+            return {
+              event_count: 12,
+              application: { app_version: status.app_version, architecture: "aarch64" },
+              current_run: { previous_run_unclean_detected: scenario === "error" },
+              events: scenario === "error" ? [{ app_version: status.app_version, error_code: "hook_setup_failed" }] : [],
+              privacy: {
+                contains_prompt_content: false,
+                contains_file_or_project_paths: false,
+                contains_claude_session_identifiers: false,
+                contains_codex_session_identifiers: false,
+                contains_raw_application_logs: false,
+                uploaded_automatically: false,
+              },
+            };
           case "choose_diagnostics_destination":
             tell("预览展示了诊断确认步骤；文件保存对话框需在原生 App 中检查。");
             return null;
